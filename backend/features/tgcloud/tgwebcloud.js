@@ -5,18 +5,23 @@ import path from "path";
 import os from "os";
 import crypto from "crypto";
 import multer from "multer";
+import bigInt from "big-integer";
 import { TelegramClient, Api } from "telegram";
 import { StringSession } from "telegram/sessions/index.js";
 import { CustomFile } from "telegram/client/uploads.js";
 import authMiddleware from "../../auth/auth.js";
 import { Folder, FolderFile, ShareLink } from "./Models/FileModels.js";
-import { getConfig, refreshConfigFromDB, writeEnvValues } from "../../config/vars.js";
+import { Settings } from "../settings/Models/SettingsModel.js";
+import { getConfig, refreshConfigFromDB } from "../../config/vars.js";
 
 const CHUNK   = 1024 * 1024;
 const PREFETCH = 15;
+const TELEGRAM_MESSAGE_CACHE_TTL_MS = 5 * 60 * 1000;
 
 const senders   = new Map();
 const metaCache = new Map();
+const telegramMessageCache = new Map();
+const telegramMessagePrefetches = new Map();
 const chunkCache = {
   data: new Map(),
   maxAge: 120000,
@@ -41,46 +46,327 @@ const chunkCache = {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-let _client = null;
-
-export async function initClient() {
-  if (_client?.connected) return _client;
-  const cfg = getConfig();
-  if (!cfg.API_ID || !cfg.API_HASH || !cfg.BOT_TOKEN) {
-    console.warn("[tgwebcloud] Telegram credentials not configured — skipping MTProto init");
-    return null;
+function cacheTelegramMessage(channelId, message) {
+  if (!message?.id) return;
+  const key = `${channelId}:${message.id}`;
+  if (telegramMessageCache.size >= 500) {
+    telegramMessageCache.delete(telegramMessageCache.keys().next().value);
   }
-  let sessionString = "";
-  try {
-    const { Settings } = await import("../settings/Models/SettingsModel.js");
-    const doc = await Settings.findOne({});
-    sessionString = doc?.telegram?.session || cfg.TG_SESSION || "";
-  } catch {
-    sessionString = cfg.TG_SESSION || "";
-  }
-  if (_client) { try { await _client.disconnect(); } catch {} _client = null; }
-  _client = new TelegramClient(new StringSession(sessionString), Number(cfg.API_ID), cfg.API_HASH, { connectionRetries: 5 });
-  await _client.start({ botAuthToken: cfg.BOT_TOKEN });
-  const savedSession = _client.session.save();
-  try {
-    const { Settings } = await import("../settings/Models/SettingsModel.js");
-    const doc = await Settings.findOne({});
-    if (doc) { doc.telegram.session = savedSession; doc.telegram.connected = true; await doc.save(); }
-  } catch (e) { console.warn("[tgwebcloud] Could not save session to DB:", e.message); }
-  writeEnvValues({ TG_SESSION: savedSession });
-  await refreshConfigFromDB();
-  console.log("[tgwebcloud] MTProto client connected, session saved");
-  return _client;
+  telegramMessageCache.set(key, {
+    message,
+    expiresAt: Date.now() + TELEGRAM_MESSAGE_CACHE_TTL_MS,
+  });
 }
 
-export async function reinitClient() {
+function getCachedTelegramMessage(channelId, messageId) {
+  const key = `${channelId}:${messageId}`;
+  const cached = telegramMessageCache.get(key);
+  if (!cached || cached.expiresAt <= Date.now()) {
+    telegramMessageCache.delete(key);
+    return null;
+  }
+  return cached.message;
+}
+
+async function getTelegramMessage(channelId, messageId, peer) {
+  let message = getCachedTelegramMessage(channelId, messageId);
+  if (message) return message;
+
+  const key = `${channelId}:${messageId}`;
+  const prefetch = telegramMessagePrefetches.get(key);
+  if (prefetch) await prefetch;
+  message = getCachedTelegramMessage(channelId, messageId);
+  if (message) return message;
+
+  const client = getClient();
+  if (!client) throw new Error("Cloud not connected");
+  [message] = await client.getMessages(peer, { ids: [Number(messageId)] });
+  cacheTelegramMessage(channelId, message);
+  return message;
+}
+
+async function prefetchTelegramMessages(files) {
+  const client = getClient();
+  if (!client) return;
+  const groups = new Map();
+  for (const file of files) {
+    if (!file.messageId || !file.channelId) continue;
+    const key = `${file.channelId}:${file.channelAccessHash || ""}`;
+    if (!groups.has(key)) groups.set(key, { ...file, ids: [] });
+    groups.get(key).ids.push(Number(file.messageId));
+  }
+  for (const group of groups.values()) {
+    const peer = group.channelAccessHash
+      ? new Api.InputPeerChannel({
+          channelId: bigInt(group.channelId),
+          accessHash: bigInt(group.channelAccessHash),
+        })
+      : group.channelId;
+    const pending = client.getMessages(peer, { ids: group.ids });
+    const keys = group.ids.map(id => `${group.channelId}:${id}`);
+    for (const key of keys) telegramMessagePrefetches.set(key, pending);
+    try {
+      const messages = await pending;
+      for (const message of messages) cacheTelegramMessage(group.channelId, message);
+    } finally {
+      for (const key of keys) {
+        if (telegramMessagePrefetches.get(key) === pending) telegramMessagePrefetches.delete(key);
+      }
+    }
+  }
+}
+
+let _client = null;
+const pendingAuth = new Map();
+const AUTH_EXPIRY_MS = 10 * 60 * 1000;
+const CHAT_PAGE_SIZE = 10;
+const MESSAGE_PAGE_SIZE = 20;
+const SOURCE_CACHE_TTL_MS = 30 * 60 * 1000;
+const sourceDialogCache = new Map();
+const dialogPageCursors = new Map();
+
+function clearSourceDialogCache() {
+  sourceDialogCache.clear();
+  dialogPageCursors.clear();
+}
+
+function getCachedSourceDialog(peerId) {
+  const cached = sourceDialogCache.get(String(peerId));
+  if (!cached || cached.expiresAt <= Date.now()) {
+    sourceDialogCache.delete(String(peerId));
+    return null;
+  }
+  return cached.dialog;
+}
+
+async function getSourceDialogPage(client, cursor, excludedChannelId) {
+  let pageOptions = { limit: CHAT_PAGE_SIZE + 1 };
+  if (cursor) {
+    const savedCursor = dialogPageCursors.get(cursor);
+    if (!savedCursor || savedCursor.expiresAt <= Date.now()) return null;
+    pageOptions = {
+      ...pageOptions,
+      offsetDate: savedCursor.offsetDate,
+      offsetId: savedCursor.offsetId,
+      offsetPeer: savedCursor.offsetPeer,
+      ignorePinned: true,
+    };
+  }
+
+  const dialogs = await client.getDialogs(pageOptions);
+  if (cursor) dialogPageCursors.delete(cursor);
+  const chats = [];
+  for (const dialog of dialogs) {
+    const peerId = dialog.id?.toString();
+    if (!peerId || String(dialog.entity?.id) === String(excludedChannelId || "")) continue;
+    sourceDialogCache.set(peerId, {
+      dialog,
+      expiresAt: Date.now() + SOURCE_CACHE_TTL_MS,
+    });
+    chats.push({
+      peerId,
+      title: dialog.title || dialog.name || "Telegram chat",
+      photoUrl: dialog.entity?.photo
+        ? `/api/cloud/source-chats/${encodeURIComponent(peerId)}/photo`
+        : "",
+    });
+    if (chats.length === CHAT_PAGE_SIZE) break;
+  }
+
+  const hasMore = dialogs.length > CHAT_PAGE_SIZE;
+  const lastDialog = chats.length
+    ? dialogs.find(dialog => dialog.id?.toString() === chats[chats.length - 1].peerId)
+    : null;
+  let nextCursor = "";
+  if (hasMore && lastDialog?.message) {
+    nextCursor = crypto.randomBytes(12).toString("hex");
+    dialogPageCursors.set(nextCursor, {
+      offsetDate: lastDialog.message.date,
+      offsetId: lastDialog.message.id,
+      offsetPeer: lastDialog.inputEntity,
+      expiresAt: Date.now() + SOURCE_CACHE_TTL_MS,
+    });
+  }
+  return { chats, hasMore, nextCursor };
+}
+
+async function getTelegramSettings() {
+  let doc = await Settings.findOne({});
+  if (!doc) doc = await Settings.create({});
+  return doc;
+}
+
+function getApiCredentials(doc) {
+  const cfg = getConfig();
+  const apiId = cfg.API_ID || doc?.telegram?.apiId;
+  const apiHash = cfg.API_HASH || doc?.telegram?.apiHash;
+  if (!apiId || !apiHash || !/^\d+$/.test(String(apiId))) {
+    throw new Error("Telegram login is not configured on this Vinnoflow server.");
+  }
+  return { apiId: Number(apiId), apiHash: String(apiHash) };
+}
+
+function makeTelegramClient(apiId, apiHash, session = "") {
+  return new TelegramClient(new StringSession(session), apiId, apiHash, { connectionRetries: 5 });
+}
+
+async function getStorageChannel(client = getClient(), createIfMissing = false) {
+  if (!client) throw new Error("Connect your Telegram account first.");
+  const doc = await getTelegramSettings();
+  let channelId = doc.telegram?.storageChannelId;
+  let accessHash = doc.telegram?.storageChannelAccessHash;
+  let peer;
+
+  if (channelId && accessHash) {
+    peer = new Api.InputPeerChannel({
+      channelId: bigInt(channelId),
+      accessHash: bigInt(accessHash),
+    });
+  } else {
+    if (!createIfMissing) return null;
+    const result = await client.invoke(new Api.channels.CreateChannel({
+      broadcast: true,
+      megagroup: false,
+      title: "Vinnoflow",
+      about: "Private file storage for Vinnoflow.",
+    }));
+    const channel = result.chats?.find(chat => chat instanceof Api.Channel);
+    if (!channel?.id || !channel?.accessHash) {
+      throw new Error("Telegram did not return the new Vinnoflow channel details.");
+    }
+    channelId = channel.id.toString();
+    accessHash = channel.accessHash.toString();
+    peer = new Api.InputPeerChannel({ channelId: channel.id, accessHash: channel.accessHash });
+    doc.telegram.storageChannelId = channelId;
+    doc.telegram.storageChannelAccessHash = accessHash;
+    await doc.save();
+  }
+
+  await client.invoke(new Api.folders.EditPeerFolders({
+    folderPeers: [new Api.InputFolderPeer({ peer, folderId: 1 })],
+  }));
+  return { channelId: String(channelId), accessHash: String(accessHash), peer };
+}
+
+async function completeTelegramLogin(pending, user) {
+  if (user?.bot) throw new Error("Telegram returned a bot account. Sign in with a personal account.");
+  const doc = await getTelegramSettings();
+  doc.telegram.apiId = String(pending.apiCredentials.apiId);
+  doc.telegram.apiHash = pending.apiCredentials.apiHash;
+  doc.telegram.session = pending.client.session.save();
+  doc.telegram.connected = true;
+  doc.telegram.userId = String(user.id);
+  doc.telegram.phoneNumber = pending.phoneNumber;
+  await doc.save();
+  clearSourceDialogCache();
+  _client = pending.client;
   try {
-    if (_client) { try { await _client.disconnect(); } catch {} _client = null; }
-    await initClient();
-    return { ok: true };
-  } catch (e) {
-    console.error("[tgwebcloud] reinitClient failed:", e.message);
-    return { ok: false, error: e.message };
+    await getStorageChannel(_client, true);
+  } catch (error) {
+    console.error("[tgwebcloud] User connected, but storage channel setup failed:", error.message);
+    throw new Error(`Telegram connected, but the private Vinnoflow channel could not be created: ${error.message}`);
+  }
+  await refreshConfigFromDB();
+  return { ok: true, connected: true };
+}
+
+function removePendingAuth(sessionId, disconnect = true) {
+  const pending = pendingAuth.get(sessionId);
+  if (!pending) return;
+  clearTimeout(pending.expiry);
+  pendingAuth.delete(sessionId);
+  if (disconnect && pending.client !== _client) pending.client.disconnect().catch(() => {});
+}
+
+export async function requestTelegramCode(sessionId, phoneNumber) {
+  if (_client) throw new Error("A Telegram account is already connected.");
+  const normalizedPhone = String(phoneNumber || "").trim();
+  if (!/^\+[1-9]\d{6,14}$/.test(normalizedPhone)) {
+    throw new Error("Enter your phone number in international format, for example +14155552671.");
+  }
+  removePendingAuth(sessionId);
+  const doc = await getTelegramSettings();
+  const apiCredentials = getApiCredentials(doc);
+  const client = makeTelegramClient(apiCredentials.apiId, apiCredentials.apiHash);
+  try {
+    await client.connect();
+    const { phoneCodeHash, isCodeViaApp } = await client.sendCode(apiCredentials, normalizedPhone);
+    const pending = { client, apiCredentials, phoneNumber: normalizedPhone, phoneCodeHash };
+    pending.expiry = setTimeout(() => removePendingAuth(sessionId), AUTH_EXPIRY_MS);
+    pending.expiry.unref?.();
+    pendingAuth.set(sessionId, pending);
+    return { ok: true, isCodeViaApp };
+  } catch (error) {
+    await client.disconnect().catch(() => {});
+    throw error;
+  }
+}
+
+export async function verifyTelegramCode(sessionId, phoneCode) {
+  const pending = pendingAuth.get(sessionId);
+  if (!pending) throw new Error("Login attempt expired. Request a new code.");
+  try {
+    const result = await pending.client.invoke(new Api.auth.SignIn({
+      phoneNumber: pending.phoneNumber,
+      phoneCodeHash: pending.phoneCodeHash,
+      phoneCode: String(phoneCode || "").trim(),
+    }));
+    if (result instanceof Api.auth.AuthorizationSignUpRequired) {
+      throw new Error("This phone number is not registered with Telegram.");
+    }
+    removePendingAuth(sessionId, false);
+    return await completeTelegramLogin(pending, result.user);
+  } catch (error) {
+    if (error.errorMessage === "SESSION_PASSWORD_NEEDED") {
+      return { ok: true, requiresPassword: true };
+    }
+    throw error;
+  }
+}
+
+export async function verifyTelegramPassword(sessionId, password) {
+  const pending = pendingAuth.get(sessionId);
+  if (!pending) throw new Error("Login attempt expired. Request a new code.");
+  if (typeof password !== "string" || !password) throw new Error("Telegram 2FA password is required.");
+  const user = await pending.client.signInWithPassword(pending.apiCredentials, {
+    password: async () => password,
+    onError: error => { throw error; },
+  });
+  removePendingAuth(sessionId, false);
+  return completeTelegramLogin(pending, user);
+}
+
+export async function initClient() {
+  if (_client) return _client;
+  const doc = await Settings.findOne({}).lean();
+  const session = doc?.telegram?.session || getConfig().TG_SESSION || "";
+  if (!session) return null;
+  let client;
+  try {
+    const apiCredentials = getApiCredentials(doc);
+    client = makeTelegramClient(apiCredentials.apiId, apiCredentials.apiHash, session);
+    await client.connect();
+    const user = await client.getMe();
+    if (user?.bot) {
+      await client.disconnect();
+      console.warn("[tgwebcloud] Saved Telegram session is a bot session; sign in with a personal account.");
+      return null;
+    }
+    _client = client;
+    clearSourceDialogCache();
+    await getStorageChannel(client, true);
+    const settings = await getTelegramSettings();
+    settings.telegram.session = client.session.save();
+    settings.telegram.connected = true;
+    settings.telegram.userId = String(user.id);
+    await settings.save();
+    console.log("[tgwebcloud] User Telegram session restored.");
+    return client;
+  } catch (error) {
+    _client = null;
+    if (client) await client.disconnect().catch(() => {});
+    console.warn("[tgwebcloud] Could not restore Telegram user session:", error.message);
+    return null;
   }
 }
 
@@ -147,24 +433,31 @@ function fileInfo(msg) {
   return { name, size, mime };
 }
 
+function mediaIdentity(message) {
+  const media = message?.media?.document || message?.media?.photo;
+  return media?.id == null ? "" : `${media.className}:${media.id.toString()}`;
+}
+
 function fileHash(msg) {
   const m = msg.media;
   const raw = m?.document ? `${m.document.id}${m.document.accessHash}` : m?.photo ? `${m.photo.id}${m.photo.accessHash}` : "";
   return crypto.createHash("md5").update(raw).digest("hex").slice(0, 6);
 }
 
-async function getProps(msgId, channelId) {
-  const { DB_CHANNEL_ID } = getConfig();
-  const resolvedChannel = channelId || DB_CHANNEL_ID;
+async function getProps(msgId, channelId, channelAccessHash) {
+  const resolvedChannel = channelAccessHash
+    ? new Api.InputPeerChannel({
+        channelId: bigInt(channelId),
+        accessHash: bigInt(channelAccessHash),
+      })
+    : channelId;
   // Message IDs are only unique per-channel, so the cache key must include
   // the channel — otherwise two different channels can collide on the same
   // numeric msgId and serve each other's file metadata/bytes.
-  const cacheKey = `${resolvedChannel}:${msgId}`;
+  const cacheKey = `${channelId}:${msgId}`;
   let p = metaCache.get(cacheKey);
   if (p) return p;
-  const client = getClient();
-  if (!client) throw new Error("Cloud not connected");
-  const [msg] = await client.getMessages(resolvedChannel, { ids: [parseInt(msgId)] });
+  const msg = await getTelegramMessage(channelId, msgId, resolvedChannel);
   if (!msg?.media) throw new Error("File not found");
   const info = fileInfo(msg), hash = fileHash(msg);
   const m = msg.media, isDoc = !!m.document, src = isDoc ? m.document : m.photo;
@@ -201,7 +494,7 @@ async function streamFile(req, res, uniqueId, forceDownload = false) {
   if (!file) return res.status(404).send("File not found");
   const msgId = file.messageId;
   if (!msgId) return res.status(404).send("No message ID for this file");
-  const p = await getProps(msgId, file.channelId);
+  const p = await getProps(msgId, file.channelId, file.channelAccessHash);
   const range = req.headers.range;
   let start = 0, end = p.size - 1;
   if (range) {
@@ -210,7 +503,8 @@ async function streamFile(req, res, uniqueId, forceDownload = false) {
   }
   if (start >= p.size) return res.status(416).set({ "Content-Range": `bytes */${p.size}` }).end();
   end = Math.min(end, p.size - 1);
-  const disposition = forceDownload ? `attachment; filename="${encodeURIComponent(p.name)}"` : `inline; filename="${encodeURIComponent(p.name)}"`;
+  const filename = file.filename || p.name;
+  const disposition = forceDownload ? `attachment; filename="${encodeURIComponent(filename)}"` : `inline; filename="${encodeURIComponent(filename)}"`;
   res.status(range ? 206 : 200).set({
     "Content-Type": p.mime, "Content-Length": end - start + 1, "Accept-Ranges": "bytes",
     "Content-Disposition": disposition, "Cache-Control": "public, max-age=31536000",
@@ -277,15 +571,453 @@ function sharePageHtml(share) {
   return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${safeFn} — Vinnoflow Share</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><style>body{min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:0;background:var(--bg,#0a0a0f)}.sp-wrap{width:100%;max-width:860px;margin:0 auto;padding:24px 20px 48px}.sp-brand{display:flex;align-items:center;gap:10px;margin-bottom:28px;padding-bottom:16px;border-bottom:1px solid var(--brd,#26262f)}.sp-brand-logo{font-size:18px;font-weight:700;color:var(--txt,#f4f4f5)}.sp-card{background:var(--surf,#101014);border:1px solid var(--brd,#26262f);border-radius:10px;overflow:hidden}.sp-hdr{padding:16px 20px;border-bottom:1px solid var(--brd,#26262f);display:flex;align-items:center;gap:12px;flex-wrap:wrap}.sp-icon{width:38px;height:38px;background:var(--surf-2,#17171d);border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:18px;color:var(--pri,#8b5cf6);flex-shrink:0}.sp-meta{flex:1;min-width:0}.sp-fn{font-size:14px;font-weight:600;color:var(--txt,#f4f4f5);word-break:break-all}.sp-sz{font-size:12px;color:var(--txt-m,#a1a1aa);margin-top:2px}.sp-dl{background:var(--pri,#8b5cf6);color:#fff;border:none;border-radius:6px;padding:8px 16px;font-size:13px;cursor:pointer;display:inline-flex;align-items:center;gap:6px;text-decoration:none;font-weight:500}.sp-player{padding:16px}.sp-footer{text-align:center;margin-top:32px;font-size:12px;color:var(--txt-d,#71717a)}</style></head><body><div class="sp-wrap"><div class="sp-brand"><div class="lt-icon" style="width:30px;height:30px;background:linear-gradient(135deg,#8b5cf6,#6366f1);border-radius:8px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:14px"><i class="fas fa-bolt"></i></div><div class="sp-brand-logo">Vinnoflow</div><span style="font-size:12px;color:var(--txt-m,#a1a1aa);margin-left:6px">Shared File</span></div><div class="sp-card"><div class="sp-hdr"><div class="sp-icon"><i class="fas ${iconName}"></i></div><div class="sp-meta"><div class="sp-fn">${safeFn}</div>${fmtSz(share.size) ? `<div class="sp-sz">${fmtSz(share.size)}</div>` : ""}</div><a class="sp-dl" href="${downloadUrl}" download="${safeFn}"><i class="fas fa-download"></i> Download</a></div>${previewHtml}</div><div class="sp-footer">Shared via Vinnoflow · Telegram-powered cloud storage</div></div></body></html>`;
 }
 
+function sourceChatType(dialog) {
+  if (dialog.isUser) return dialog.entity?.bot ? "bot" : "dm";
+  if (dialog.isGroup) return "group";
+  return "channel";
+}
+
+function restrictedForwardError(error) {
+  const code = String(error?.errorMessage || error?.message || "");
+  return /CHAT_FORWARDS_RESTRICTED|FORWARDS_RESTRICTED|MESSAGE_FORWARDS_RESTRICTED/i.test(code);
+}
+
+function getMessageThumbnail(message) {
+  const thumbnails = message.media?.document?.thumbs || message.media?.photo?.sizes || [];
+  return thumbnails.find(thumb => thumb.type === "m")
+    || thumbnails.find(thumb => thumb.type === "y")
+    || thumbnails[thumbnails.length - 1]
+    || null;
+}
+
+function getProgressPercent(current, total) {
+  const currentValue = Number(current?.toString?.() ?? current);
+  const totalValue = Number(total?.toString?.() ?? total);
+  if (!Number.isFinite(currentValue) || !Number.isFinite(totalValue) || totalValue <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((currentValue / totalValue) * 100)));
+}
+
+async function copyMediaToStorage(client, storage, message, folderId, sourcePeerId, reportProgress = () => {}) {
+  const metadata = fileInfo(message);
+  const token = crypto.randomBytes(16).toString("hex");
+  const mediaTempPath = path.join(os.tmpdir(), `vnf_import_${token}.tmp`);
+  const thumbTempPath = path.join(os.tmpdir(), `vnf_import_${token}_thumb.jpg`);
+  const tempPaths = new Set([mediaTempPath, thumbTempPath]);
+  const lastProgress = { download: -1, upload: -1 };
+  const emitProgress = (phase, percent) => {
+    const value = Math.max(0, Math.min(100, Math.round(percent)));
+    if (value === 100 || value - lastProgress[phase] >= 1) {
+      lastProgress[phase] = value;
+      reportProgress(phase, value);
+    }
+  };
+
+  try {
+    emitProgress("download", 0);
+    const downloadedMedia = await client.downloadMedia(message, {
+      outputFile: mediaTempPath,
+      progressCallback: (downloaded, total) => emitProgress("download", getProgressPercent(downloaded, total)),
+    });
+    const mediaPath = typeof downloadedMedia === "string" ? downloadedMedia : mediaTempPath;
+    tempPaths.add(mediaPath);
+    if (Buffer.isBuffer(downloadedMedia)) await fs.promises.writeFile(mediaTempPath, downloadedMedia);
+
+    const mediaStat = await fs.promises.stat(mediaPath);
+    if (!mediaStat.isFile() || mediaStat.size === 0) {
+      throw new Error("Telegram returned an empty media file.");
+    }
+    emitProgress("download", 100);
+
+    let thumbPath = "";
+    const thumbnail = getMessageThumbnail(message);
+    if (thumbnail) {
+      try {
+        const downloadedThumb = await client.downloadMedia(message, {
+          outputFile: thumbTempPath,
+          thumb: thumbnail,
+        });
+        const downloadedThumbPath = typeof downloadedThumb === "string" ? downloadedThumb : thumbTempPath;
+        tempPaths.add(downloadedThumbPath);
+        if (Buffer.isBuffer(downloadedThumb)) await fs.promises.writeFile(thumbTempPath, downloadedThumb);
+        const thumbStat = await fs.promises.stat(downloadedThumbPath);
+        if (thumbStat.isFile() && thumbStat.size > 0 && thumbStat.size <= 20 * 1024) {
+          thumbPath = downloadedThumbPath;
+        } else {
+          console.warn(`[tgwebcloud] Skipping invalid or oversized source thumbnail for message ${message.id}.`);
+        }
+      } catch (error) {
+        console.warn(`[tgwebcloud] Could not download source thumbnail for message ${message.id}: ${error.message}`);
+      }
+    }
+
+    const sourceAttributes = message.media?.document?.attributes || [];
+    const videoAttribute = sourceAttributes.find(attribute => attribute.className === "DocumentAttributeVideo");
+    const isVideo = Boolean(videoAttribute || metadata.mime.startsWith("video/"));
+    const isImage = Boolean(message.media?.photo || metadata.mime.startsWith("image/"));
+    const supportsStreaming = isVideo
+      && (Boolean(videoAttribute?.supportsStreaming) || /\.mp4$/i.test(metadata.name));
+    const attributes = sourceAttributes
+      .filter(attribute => attribute.className !== "DocumentAttributeFilename")
+      .map(attribute => {
+        if (attribute.className !== "DocumentAttributeVideo") return attribute;
+        return new Api.DocumentAttributeVideo({
+          roundMessage: attribute.roundMessage,
+          supportsStreaming,
+          nosound: attribute.nosound,
+          duration: attribute.duration,
+          w: attribute.w,
+          h: attribute.h,
+          preloadPrefixSize: attribute.preloadPrefixSize,
+          videoStartTs: attribute.videoStartTs,
+          videoCodec: attribute.videoCodec,
+        });
+      });
+    attributes.push(new Api.DocumentAttributeFilename({ fileName: metadata.name }));
+
+    emitProgress("upload", 0);
+    const storedMessage = await client.sendFile(storage.peer, {
+      file: new CustomFile(metadata.name, mediaStat.size, mediaPath),
+      caption: message.message || "",
+      formattingEntities: message.entities || [],
+      forceDocument: !isVideo && !isImage,
+      attributes,
+      ...(isVideo && thumbPath ? { thumb: thumbPath } : {}),
+      supportsStreaming,
+      workers: 4,
+      progressCallback: progress => emitProgress("upload", getProgressPercent(progress, 1)),
+    });
+    emitProgress("upload", 100);
+    try {
+      return await saveImportedFile({
+        folderId,
+        sourcePeerId,
+        sourceMessage: message,
+        storage,
+        storedMessage,
+      });
+    } catch (error) {
+      try {
+        await client.deleteMessages(storage.peer, [storedMessage.id], { revoke: true });
+      } catch (cleanupError) {
+        console.error(`[tgwebcloud] Could not remove unindexed storage message ${storedMessage.id}: ${cleanupError.message}`);
+      }
+      throw error;
+    }
+  } finally {
+    for (const tempPath of tempPaths) {
+      try {
+        await fs.promises.unlink(tempPath);
+      } catch (error) {
+        if (error.code !== "ENOENT") {
+          console.error(`[tgwebcloud] Could not remove temporary import file ${tempPath}: ${error.message}`);
+        }
+      }
+    }
+  }
+}
+
+async function saveImportedFile({ folderId, sourcePeerId, sourceMessage, storage, storedMessage }) {
+  if (!storedMessage?.id) throw new Error("Telegram did not return the saved message.");
+  const sourceMessageId = Number(sourceMessage?.id);
+  if (!Number.isSafeInteger(sourceMessageId) || sourceMessageId <= 0) {
+    throw new Error("Telegram did not return a valid source message ID.");
+  }
+  const metadata = fileInfo(storedMessage);
+  const sourceMetadata = fileInfo(sourceMessage);
+  const uniqueId = Math.random().toString(36).slice(2, 9) + Date.now().toString(36);
+  await FolderFile.create({
+    folderId,
+    filename: sourceMetadata.name || metadata.name,
+    fileId: "",
+    messageId: storedMessage.id,
+    channelId: storage.channelId,
+    channelAccessHash: storage.accessHash,
+    sourcePeerId: String(sourcePeerId),
+    sourceMessageId,
+    caption: sourceMessage.message || "",
+    uniqueId,
+    size: sourceMetadata.size || metadata.size,
+  });
+  return { filename: sourceMetadata.name || metadata.name, messageId: storedMessage.id };
+}
+
+async function importSourceMessage({ client, storage, dialog, folderId, peerId, messageId, reportMode, reportProgress }) {
+  const sourcePeerId = String(peerId);
+  const alreadyImported = await FolderFile.findOne({
+    folderId,
+    sourcePeerId,
+    sourceMessageId: messageId,
+  }).lean();
+  if (alreadyImported) {
+    return { alreadyImported: true, filename: alreadyImported.filename };
+  }
+
+  const [message] = await client.getMessages(dialog.inputEntity, { ids: [messageId] });
+  const hasFile = message?.media instanceof Api.MessageMediaDocument || message?.media instanceof Api.MessageMediaPhoto;
+  if (!hasFile) throw new Error("This Telegram message does not contain an importable file.");
+
+  let saved;
+  const copyToStorage = async () => {
+    reportMode("copy");
+    return copyMediaToStorage(
+      client,
+      storage,
+      message,
+      folderId,
+      sourcePeerId,
+      reportProgress,
+    );
+  };
+
+  if (message.noforwards || dialog.entity?.noforwards) {
+    saved = await copyToStorage();
+  } else {
+    reportMode("forward");
+    try {
+      const recentBefore = await client.getMessages(storage.peer, { limit: 20 });
+      const previousMessageIds = new Set(recentBefore.map(item => item.id));
+      const forwarded = await client.forwardMessages(storage.peer, {
+        messages: message.id,
+        fromPeer: dialog.inputEntity,
+        dropAuthor: true,
+      });
+      let storedMessage = Array.isArray(forwarded)
+        ? forwarded.find(item => item?.id)
+        : forwarded?.id ? forwarded : null;
+      if (!storedMessage) {
+        const sourceMediaIdentity = mediaIdentity(message);
+        const recentAfter = await client.getMessages(storage.peer, { limit: 30 });
+        storedMessage = recentAfter.find(item =>
+          !previousMessageIds.has(item.id) && mediaIdentity(item) === sourceMediaIdentity
+        );
+      }
+      saved = await saveImportedFile({
+        folderId,
+        sourcePeerId,
+        sourceMessage: message,
+        storage,
+        storedMessage,
+      });
+    } catch (error) {
+      if (!restrictedForwardError(error)) throw error;
+      saved = await copyToStorage();
+    }
+  }
+
+  return { ...saved, alreadyImported: false };
+}
+
 // ── initRoutes: called from index.js AFTER mounting all other routes ───────────
 export async function initRoutes() {
   const app = await getApp();
 
+  app.post("/cloud/auth/send-code", authMiddleware, async (req, res) => {
+    try {
+      const result = await requestTelegramCode(req.sessionID, req.body?.phoneNumber);
+      res.json(result);
+    } catch (error) {
+      console.error("[tgwebcloud] Send login code failed:", error.message);
+      res.status(400).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.post("/cloud/auth/verify-code", authMiddleware, async (req, res) => {
+    try {
+      res.json(await verifyTelegramCode(req.sessionID, req.body?.code));
+    } catch (error) {
+      console.error("[tgwebcloud] Verify login code failed:", error.message);
+      res.status(400).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.post("/cloud/auth/verify-password", authMiddleware, async (req, res) => {
+    try {
+      res.json(await verifyTelegramPassword(req.sessionID, req.body?.password));
+    } catch (error) {
+      console.error("[tgwebcloud] Verify 2FA password failed:", error.message);
+      res.status(400).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.post("/cloud/auth/ensure-storage-channel", authMiddleware, wrap(async (_req, res) => {
+    const channel = await getStorageChannel(getClient(), true);
+    res.json({ ok: true, storageChannel: channel.channelId });
+  }));
+
+  app.get("/api/cloud/source-chats", authMiddleware, wrap(async (req, res) => {
+    const client = getClient();
+    if (!client) return res.status(503).json({ ok: false, error: "Connect Telegram first." });
+    const settings = await Settings.findOne({}).lean();
+    const cursor = String(req.query.cursor || "");
+    if (cursor && !dialogPageCursors.has(cursor)) {
+      return res.status(400).json({ ok: false, error: "Chat list expired. Close and reopen the importer." });
+    }
+    const page = await getSourceDialogPage(client, cursor, settings?.telegram?.storageChannelId);
+    if (!page) return res.status(400).json({ ok: false, error: "Chat list expired. Close and reopen the importer." });
+    res.json({ ok: true, ...page });
+  }));
+
+  app.get("/api/cloud/source-chats/:peerId/photo", authMiddleware, wrap(async (req, res) => {
+    const client = getClient();
+    if (!client) return res.status(503).json({ ok: false, error: "Connect Telegram first." });
+    const dialog = getCachedSourceDialog(req.params.peerId);
+    if (!dialog?.entity?.photo) return res.status(404).end();
+    const photo = await client.downloadProfilePhoto(dialog.entity, { isBig: false });
+    if (!photo?.length) return res.status(404).end();
+    res.set({ "Content-Type": "image/jpeg", "Cache-Control": "private, max-age=3600" }).send(photo);
+  }));
+
+  app.get("/api/cloud/source-chats/:peerId/messages", authMiddleware, wrap(async (req, res) => {
+    const client = getClient();
+    if (!client) return res.status(503).json({ ok: false, error: "Connect Telegram first." });
+    const dialog = getCachedSourceDialog(req.params.peerId);
+    if (!dialog) return res.status(409).json({ ok: false, error: "Chat list expired. Close and reopen the importer." });
+    const folderId = String(req.query.folderId || "");
+    const folder = folderId ? await Folder.findOne({ folderId }).lean() : null;
+    if (!folder) return res.status(400).json({ ok: false, error: "A valid Vinnoflow folder is required." });
+    const offsetId = Number(req.query.offsetId || 0);
+    if (!Number.isSafeInteger(offsetId) || offsetId < 0) {
+      return res.status(400).json({ ok: false, error: "Invalid message page cursor." });
+    }
+    const page = await client.getMessages(dialog.inputEntity, {
+      limit: MESSAGE_PAGE_SIZE,
+      offsetId,
+    });
+    const sourcePeerId = String(req.params.peerId);
+    const importedFiles = page.length
+      ? await FolderFile.find({
+          folderId,
+          sourcePeerId,
+          sourceMessageId: { $in: page.map(message => Number(message.id)) },
+        }).lean()
+      : [];
+    const importedMessageIds = new Set(importedFiles.map(file => Number(file.sourceMessageId)));
+    const chatType = sourceChatType(dialog);
+    const files = page
+      .filter(message => message.media instanceof Api.MessageMediaDocument || message.media instanceof Api.MessageMediaPhoto)
+      .map(message => ({
+        id: message.id,
+        filename: fileInfo(message).name,
+        size: fileInfo(message).size,
+        date: message.date,
+        caption: message.message || "",
+        protected: Boolean(message.noforwards || dialog.entity?.noforwards),
+        chatType,
+        imported: importedMessageIds.has(message.id),
+      }));
+    const lastMessage = page[page.length - 1];
+    res.json({
+      ok: true,
+      messages: files,
+      hasMore: page.length === MESSAGE_PAGE_SIZE && Boolean(lastMessage?.id),
+      nextOffsetId: lastMessage?.id || 0,
+    });
+  }));
+
+  app.post("/cloud/import", authMiddleware, async (req, res) => {
+    try {
+      const { folderId, peerId } = req.body || {};
+      const requestedIds = Array.isArray(req.body?.messageIds)
+        ? req.body.messageIds
+        : req.body?.messageId !== undefined ? [req.body.messageId] : [];
+      const parsedIds = requestedIds.map(Number);
+      const messageIds = [...new Set(parsedIds)];
+      if (
+        !folderId
+        || !peerId
+        || !messageIds.length
+        || messageIds.length > 20
+        || parsedIds.some(id => !Number.isSafeInteger(id) || id <= 0)
+      ) {
+        return res.status(400).json({ ok: false, error: "A folder, source chat, and 1–20 valid messages are required." });
+      }
+
+      const client = getClient();
+      if (!client) return res.status(503).json({ ok: false, error: "Connect Telegram first." });
+      const folder = await Folder.findOne({ folderId }).lean();
+      if (!folder) return res.status(404).json({ ok: false, error: "Vinnoflow folder was not found." });
+      const dialog = getCachedSourceDialog(peerId);
+      if (!dialog) return res.status(409).json({ ok: false, error: "Chat list expired. Close and reopen the importer." });
+      const storage = await getStorageChannel(client, true);
+
+      res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache");
+      res.setHeader("Connection", "keep-alive");
+      res.setHeader("X-Accel-Buffering", "no");
+      if (res.flushHeaders) res.flushHeaders();
+      const sendProgress = data => {
+        try {
+          if (!res.writableEnded) res.write(`data: ${JSON.stringify(data)}\n\n`);
+        } catch (error) {
+          console.warn("[tgwebcloud] Could not write import progress:", error.message);
+        }
+      };
+
+      let successCount = 0;
+      const failures = [];
+      for (let index = 0; index < messageIds.length; index++) {
+        const messageId = messageIds[index];
+        sendProgress({ phase: "file_start", messageId, index, total: messageIds.length });
+        try {
+          const result = await importSourceMessage({
+            client,
+            storage,
+            dialog,
+            folderId,
+            peerId,
+            messageId,
+            reportMode: mode => sendProgress({ phase: "file_mode", messageId, mode }),
+            reportProgress: (stage, percent) => sendProgress({
+              phase: "file_progress",
+              messageId,
+              stage,
+              percent,
+            }),
+          });
+          successCount++;
+          sendProgress({
+            phase: "file_complete",
+            messageId,
+            filename: result.filename,
+            alreadyImported: Boolean(result.alreadyImported),
+          });
+        } catch (error) {
+          console.error(`[tgwebcloud] Import failed for source message ${messageId}:`, error.message);
+          failures.push({ messageId, error: error.message || "Could not import this Telegram file." });
+          sendProgress({
+            phase: "file_error",
+            messageId,
+            error: error.message || "Could not import this Telegram file.",
+          });
+        }
+      }
+      sendProgress({
+        phase: "batch_complete",
+        total: messageIds.length,
+        successCount,
+        failedCount: failures.length,
+        failures,
+      });
+      res.end();
+    } catch (error) {
+      console.error("[tgwebcloud] Telegram import request failed:", error.stack || error);
+      if (res.headersSent) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      res.status(500).json({ ok: false, error: error.message || "Could not import Telegram files." });
+    }
+  });
+
   // ── GET /api/cloud/folders ─────────────────────────────────────────────────
   app.get("/api/cloud/folders", authMiddleware, wrap(async (req, res) => {
-    const { DB_CHANNEL_ID } = getConfig();
     const folders = await Folder.find({ parentId: null }).lean();
-    res.json({ ok: true, folders, dbChannelId: DB_CHANNEL_ID });
+    const doc = await Settings.findOne({}).lean();
+    res.json({
+      ok: true,
+      folders,
+      storageReady: Boolean(doc?.telegram?.storageChannelId && doc?.telegram?.storageChannelAccessHash),
+    });
   }));
 
   // ── GET /api/cloud/folder-data/* ──────────────────────────────────────────
@@ -296,29 +1028,55 @@ export async function initRoutes() {
       cur = await Folder.findOne({ name: decodeURIComponent(seg), parentId: cur ? cur.folderId : null });
       if (!cur) return res.status(404).json({ ok: false, error: `Folder not found: ${seg}` });
     }
+    const requestedPage = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+    const pageSize = 20;
+    const filesTotal = await FolderFile.countDocuments({ folderId: cur.folderId });
+    const totalPages = Math.max(1, Math.ceil(filesTotal / pageSize));
+    const page = Math.min(requestedPage, totalPages);
     const [files, subfolders, allFolders] = await Promise.all([
-      FolderFile.find({ folderId: cur.folderId }).lean(),
+      FolderFile.find({ folderId: cur.folderId })
+        .sort({ filename: 1, uniqueId: 1 })
+        .skip((page - 1) * pageSize)
+        .limit(pageSize)
+        .lean(),
       Folder.find({ parentId: cur.folderId }).lean(),
       Folder.find({}, "name folderId").lean(),
     ]);
-    files.sort((a, b) => a.filename.localeCompare(b.filename));
+    const visualFiles = files.filter(file =>
+      /\.(mp4|m4v|mkv|mov|avi|webm|ogv|mpeg|mpg|3gp|wmv|flv|ts|mts|m2ts|jpg|jpeg|png|gif|webp|bmp|avif|apng|svg|ico|tif|tiff|heic|heif|jxl)$/i.test(file.filename || "")
+    );
+    if (visualFiles.length) {
+      prefetchTelegramMessages(visualFiles).catch(error => {
+        console.warn("[tgwebcloud] Thumbnail message prefetch failed:", error.message);
+      });
+    }
     const breadcrumb = [{ label: "Cloud", url: "/cloud" }];
     let bPath = "";
     segs.forEach((s, i) => {
       bPath += (i ? "/" : "") + s;
       breadcrumb.push({ label: decodeURIComponent(s), url: `/cloud/folder/${bPath}`, last: i === segs.length - 1 });
     });
-    res.json({ ok: true, folder: cur, subfolders, files, breadcrumb, allFolders });
+    res.json({
+      ok: true,
+      folder: cur,
+      subfolders,
+      files,
+      filesTotal,
+      page,
+      pageSize,
+      totalPages,
+      breadcrumb,
+      allFolders,
+    });
   }));
 
   // ── POST /cloud/folder ─────────────────────────────────────────────────────
   app.post("/cloud/folder", authMiddleware, wrap(async (req, res) => {
-    const { DB_CHANNEL_ID } = getConfig();
-    const { name, parentId, channelId } = req.body;
+    const { name, parentId } = req.body;
     if (!name) return res.json({ ok: false, error: "Folder name required" });
+    const storage = await getStorageChannel(getClient(), true);
     const folderId = (Date.now().toString(36) + Math.random().toString(36).slice(2, 5)).toLowerCase();
-    const resolvedChannelId = channelId?.trim() || String(DB_CHANNEL_ID);
-    await Folder.create({ name, folderId, parentId: parentId || null, channelId: resolvedChannelId });
+    await Folder.create({ name, folderId, parentId: parentId || null, channelId: storage.channelId });
     res.json({ ok: true, folderId });
   }));
 
@@ -407,18 +1165,15 @@ export async function initRoutes() {
     const files = [...(req.files?.files || []), ...(req.files?.file || [])];
     const cleanupAll = () => { for (const f of files) { try { fs.unlinkSync(f.path); } catch {} } };
     try {
-      const { DB_CHANNEL_ID } = getConfig();
       const client = getClient();
       if (!client) { sendProgress({ phase: "error", message: "Cloud not connected." }); cleanupAll(); return res.end(); }
       const { folderId } = req.body;
       if (!files.length || !folderId) { sendProgress({ phase: "error", message: "Missing file(s) or folderId" }); cleanupAll(); return res.end(); }
 
-      // Route the upload to the channel the folder is linked to (per-folder
-      // channel mapping), falling back to the default DB channel only when
-      // the folder has no channelId of its own. This mirrors the bot's
-      // per-channel folder routing so web and Telegram uploads stay in sync.
       const folder = await Folder.findOne({ folderId }).lean();
-      const targetChannel = folder?.channelId || DB_CHANNEL_ID;
+      if (!folder) { sendProgress({ phase: "error", message: "Folder not found" }); cleanupAll(); return res.end(); }
+      const storage = await getStorageChannel(client, true);
+      const targetChannel = storage.peer;
 
       const totalFiles = files.length;
       let successCount = 0;
@@ -451,7 +1206,16 @@ export async function initRoutes() {
           });
           const msg = await client.sendFile(targetChannel, { file: uploadedFile, caption: fileName, forceDocument: true });
           const uniqueId = Math.random().toString(36).slice(2, 9) + Date.now().toString(36);
-          await FolderFile.create({ folderId, filename: fileName, fileId: "", messageId: msg.id, channelId: String(targetChannel), uniqueId, size: totalSize });
+          await FolderFile.create({
+            folderId,
+            filename: fileName,
+            fileId: "",
+            messageId: msg.id,
+            channelId: storage.channelId,
+            channelAccessHash: storage.accessHash,
+            uniqueId,
+            size: totalSize,
+          });
           sendProgress({ phase: "telegram_progress", ...fileMeta, percent: 100, uploaded: formatBytes(totalSize), total: formatBytes(totalSize) });
           sendProgress({ phase: "file_complete", ...fileMeta });
           successCount++;
@@ -498,18 +1262,36 @@ export async function initRoutes() {
 
   // ── GET /api/thumb-url ─────────────────────────────────────────────────────
   app.get("/api/thumb-url", authMiddleware, wrap(async (req, res) => {
-    const { BOT_TOKEN } = getConfig();
     const { thumbId } = req.query;
     if (!thumbId) return res.status(400).json({ error: "Missing thumbId" });
     const file = await FolderFile.findOne({ uniqueId: thumbId }).lean();
     if (file) return res.json({ url: `/stream/${thumbId}` });
-    try {
-      const { getBot } = await import("../../bot.js");
-      const bot = getBot();
-      if (!bot) return res.status(503).json({ error: "Bot not initialized" });
-      const tf = await bot.getFile(thumbId);
-      return res.json({ url: `https://api.telegram.org/file/bot${BOT_TOKEN}/${tf.file_path}` });
-    } catch { return res.status(404).json({ error: "Thumb not found" }); }
+    return res.status(404).json({ error: "Thumb not found" });
+  }));
+
+  app.get("/api/cloud/file/:uniqueId/thumbnail", authMiddleware, wrap(async (req, res) => {
+    const file = await FolderFile.findOne({ uniqueId: req.params.uniqueId }).lean();
+    if (!file?.messageId || !file.channelId) return res.status(404).end();
+
+    const client = getClient();
+    if (!client) return res.status(503).json({ error: "Cloud not connected." });
+    const channel = file.channelAccessHash
+      ? new Api.InputPeerChannel({
+          channelId: bigInt(file.channelId),
+          accessHash: bigInt(file.channelAccessHash),
+        })
+      : file.channelId;
+    const message = await getTelegramMessage(file.channelId, file.messageId, channel);
+    const thumbnails = message?.media?.document?.thumbs || message?.media?.photo?.sizes || [];
+    const thumbnail = thumbnails.find(item => item.type === "m") || thumbnails[0];
+    if (!thumbnail) return res.status(404).end();
+
+    const image = await client.downloadMedia(message, { thumb: thumbnail });
+    if (!image?.length) return res.status(404).end();
+    res.set({
+      "Content-Type": "image/jpeg",
+      "Cache-Control": "private, max-age=86400",
+    }).send(image);
   }));
 
   // ── POST /cloud/share ──────────────────────────────────────────────────────
@@ -519,20 +1301,31 @@ export async function initRoutes() {
       if (!uniqueId) return res.status(400).json({ error: "Missing uniqueId" });
       const file = await FolderFile.findOne({ uniqueId }).lean();
       if (!file) return res.status(404).json({ error: "File not found" });
+      if (!file.messageId || !file.channelId) {
+        return res.status(409).json({ error: "This file is missing its Telegram storage reference and cannot be shared." });
+      }
       let share = await ShareLink.findOne({ uniqueId }).lean();
       if (!share) {
         const token = crypto.randomBytes(20).toString("hex");
-        share = await ShareLink.create({ token, uniqueId: file.uniqueId, fileId: file.fileId || "", filename: file.filename, size: file.size });
+        share = await ShareLink.create({ token, uniqueId: file.uniqueId, filename: file.filename, size: file.size });
       }
       res.json({ token: share.token, url: `/share/${share.token}` });
     } catch (err) { console.error("Share create:", err.message); res.status(500).json({ error: "Server error" }); }
   });
 
   // ── GET /cloud/setup-status ────────────────────────────────────────────────
-  app.get("/cloud/setup-status", authMiddleware, (req, res) => {
-    const cfg = getConfig();
-    res.json({ configured: !!(cfg.API_ID && cfg.API_HASH && cfg.BOT_TOKEN && cfg.DB_CHANNEL_ID), connected: !!_client });
-  });
+  app.get("/cloud/setup-status", authMiddleware, wrap(async (_req, res) => {
+    const doc = await Settings.findOne({}).lean();
+    res.json({
+      configured: Boolean(
+        (doc?.telegram?.apiId || getConfig().API_ID) &&
+        (doc?.telegram?.apiHash || getConfig().API_HASH),
+      ),
+      connected: Boolean(_client),
+      phoneNumber: doc?.telegram?.phoneNumber || "",
+      storageReady: Boolean(doc?.telegram?.storageChannelId && doc?.telegram?.storageChannelAccessHash),
+    });
+  }));
 
   // ── GET /share/stream/:token ───────────────────────────────────────────────
   app.get("/share/stream/:token", wrap(async (req, res) => {
@@ -564,5 +1357,6 @@ export async function initRoutes() {
     for (const [k, v] of chunkCache.data) if (now - v.ts > chunkCache.maxAge) chunkCache.data.delete(k);
   }, 30000);
 
+  await initClient();
   console.log("[tgwebcloud] All routes registered");
 }

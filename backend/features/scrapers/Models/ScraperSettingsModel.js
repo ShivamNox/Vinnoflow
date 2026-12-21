@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { createModelAdapter } from '../../../config/localStore.js';
 
 const scraperSettingsSchema = new mongoose.Schema({
     name: { type: String, required: true, unique: true }, // 'hdhub4u'
@@ -14,4 +15,12 @@ const scraperSettingsSchema = new mongoose.Schema({
     isRunning: { type: Boolean, default: false }
 }, { timestamps: true });
 
-export default mongoose.model('ScraperSettings', scraperSettingsSchema);
+export default createModelAdapter(mongoose.model('ScraperSettings', scraperSettingsSchema), 'ScraperSettings', {
+    enabled: false,
+    interval: 600,
+    intervalUnit: 'minutes',
+    startPage: 1,
+    lastScrapedPage: 0,
+    caughtUp: false,
+    isRunning: false,
+});

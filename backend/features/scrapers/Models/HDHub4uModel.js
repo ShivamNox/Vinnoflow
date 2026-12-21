@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { createModelAdapter } from '../../../config/localStore.js';
 
 const qualitySchema = new mongoose.Schema({
     quality: { type: String },   // e.g. "720p", "1080p HIGH", "480p HEVC"
@@ -31,4 +32,4 @@ const hdhub4uSchema = new mongoose.Schema({
 hdhub4uSchema.index({ title: 'text' });
 hdhub4uSchema.index({ type: 1, createdAt: -1 });
 
-export default mongoose.model('HDHub4u', hdhub4uSchema);
+export default createModelAdapter(mongoose.model('HDHub4u', hdhub4uSchema));

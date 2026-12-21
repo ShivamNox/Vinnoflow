@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { createModelAdapter } from '../../../config/localStore.js';
 
 const folderSchema = new mongoose.Schema({
   name:      { type: String, required: true },
@@ -14,6 +15,10 @@ const fileSchema = new mongoose.Schema({
   fileId:    String,
   messageId: Number,
   channelId: String,
+  channelAccessHash: String,
+  sourcePeerId: String,
+  sourceMessageId: Number,
+  caption: String,
   uniqueId:  { type: String, unique: true },
   size:      Number,
   thumbId:   String,
@@ -22,12 +27,11 @@ const fileSchema = new mongoose.Schema({
 const shareLinkSchema = new mongoose.Schema({
   token:     { type: String, unique: true, required: true },
   uniqueId:  { type: String, required: true },
-  fileId:    { type: String, required: true },
   filename:  { type: String, required: true },
   size:      Number,
   createdAt: { type: Date, default: Date.now },
 });
 
-export const Folder     = mongoose.model('Folder', folderSchema);
-export const FolderFile = mongoose.model('FolderFile', fileSchema);
-export const ShareLink  = mongoose.model('ShareLink', shareLinkSchema);
+export const Folder     = createModelAdapter(mongoose.model('Folder', folderSchema));
+export const FolderFile = createModelAdapter(mongoose.model('FolderFile', fileSchema));
+export const ShareLink  = createModelAdapter(mongoose.model('ShareLink', shareLinkSchema));

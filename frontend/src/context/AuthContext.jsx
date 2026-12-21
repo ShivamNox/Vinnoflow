@@ -7,56 +7,52 @@ export function AuthProvider({ children }) {
     loading: true,
     authenticated: false,
     user: null,
-    setupComplete: true, // optimistic; corrected after fetch
   });
 
   const fetchMe = useCallback(async () => {
     try {
-      // Fetch both auth status and setup status in parallel
-      const [meRes, setupRes] = await Promise.all([
-        fetch('/api/me', { credentials: 'include' }),
-        fetch('/api/setup/status', { credentials: 'include' }),
-      ]);
-      const [meData, setupData] = await Promise.all([meRes.json(), setupRes.json()]);
+      const meRes = await fetch('/api/me', { credentials: 'include' });
+      const meData = await meRes.json();
       setState({
         loading: false,
         authenticated: meData.authenticated || false,
         user: meData.user || null,
-        setupComplete: setupData.setupComplete || false,
       });
     } catch {
-      setState({ loading: false, authenticated: false, user: null, setupComplete: false });
+      setState({ loading: false, authenticated: false, user: null });
     }
   }, []);
 
   useEffect(() => { fetchMe(); }, [fetchMe]);
 
-  const login = async (email, password) => {
-    const res = await fetch('/login', {
+  const authenticate = async (path, body) => {
+    const res = await fetch(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify(body),
     });
     const data = await res.json();
     if (data.ok) {
       await fetchMe();
       return { ok: true };
     }
-    return { ok: false, error: data.error || 'Login failed' };
+    return { ok: false, error: data.error || 'Request failed' };
   };
+
+  const login = (email, password) => authenticate('/login', { email, password });
+  const register = (email, password, confirmPassword) =>
+    authenticate('/register', { email, password, confirmPassword });
 
   const logout = async () => {
     await fetch('/logout', { credentials: 'include' });
-    // Setup is a one-time flow — logging out must only clear the session,
-    // never send the user back through /setup.
-    setState(prev => ({ ...prev, loading: false, authenticated: false, user: null, setupComplete: true }));
+    setState(prev => ({ ...prev, loading: false, authenticated: false, user: null }));
   };
 
   const refreshUser = fetchMe;
 
   return (
-    <AuthContext.Provider value={{ ...state, login, logout, refreshUser }}>
+    <AuthContext.Provider value={{ ...state, login, register, logout, refreshUser }}>
       {children}
     </AuthContext.Provider>
   );

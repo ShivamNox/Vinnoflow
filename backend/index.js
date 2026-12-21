@@ -1,5 +1,6 @@
 // index.js
-import { connectDB } from "./config/db.js";
+import { connectDB, disconnectDB } from "./config/db.js";
+import { migrateLocalData } from "./config/localStore.js";
 import { refreshConfigFromDB, getConfig } from "./config/vars.js";
 import { app, addCatchAll } from "./app.js";
 import { initScrapers } from './features/scrapers/scrapers.js';
@@ -27,8 +28,14 @@ async function boot() {
     const result = await connectDB(cfg.MONGO_URI);
     console.log("[boot] DB connect result:", result);
     if (result.ok) {
-      await refreshConfigFromDB();
-      console.log("[boot] Config refreshed from DB");
+      try {
+        await migrateLocalData(cfg.MONGO_URI);
+        await refreshConfigFromDB();
+        console.log("[boot] Config refreshed from DB");
+      } catch (error) {
+        console.error("[boot] Local data migration failed:", error.message);
+        await disconnectDB();
+      }
     }
   }
 
@@ -48,35 +55,6 @@ async function boot() {
   const scraperRoutes = await import('./features/scrapers/scraperRoutes.js');
   app.use('/api/scrapers', scraperRoutes.default);
   await initScrapers();
-
-  // ── Telegram init ──
-  const fullCfg = getConfig();
-  console.log(
-    "[boot] TG creds exist:",
-    !!(fullCfg.API_ID && fullCfg.API_HASH && fullCfg.BOT_TOKEN),
-  );
-
-  if (fullCfg.API_ID && fullCfg.API_HASH && fullCfg.BOT_TOKEN) {
-    try {
-      const { initClient } = await import("./features/tgcloud/tgwebcloud.js");
-      await initClient();
-      console.log("[boot] MTProto ready");
-    } catch (e) {
-      console.warn("[boot] MTProto init failed:", e.message);
-    }
-
-    try {
-      const { reinitBot } = await import("./bot.js");
-      await reinitBot();
-      const { registerBotHandlers } = await import(
-        "./features/tgcloud/tgbotcloud.js"
-      );
-      registerBotHandlers();
-      console.log("[boot] Bot ready");
-    } catch (e) {
-      console.warn("[boot] Bot init failed:", e.message);
-    }
-  }
 
   // ── Add React catch-all LAST (after all API routes) ──
   addCatchAll();

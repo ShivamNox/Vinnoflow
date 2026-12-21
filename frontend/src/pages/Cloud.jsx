@@ -21,7 +21,7 @@ export default function Cloud() {
   const [folders,    setFolders]    = useState([]);
   const [loading,    setLoading]    = useState(true);
   const [error,      setError]      = useState('');
-  const [tgStatus,   setTgStatus]   = useState({ configured: false, connected: false });
+  const [tgStatus,   setTgStatus]   = useState({ configured: false, connected: false, storageReady: false });
 
   // Modals
   const [showNew,    setShowNew]    = useState(false);
@@ -30,7 +30,11 @@ export default function Cloud() {
   const [showSetup,  setShowSetup]  = useState(false);
 
   const [newName,    setNewName]    = useState('');
-  const [newChanId,  setNewChanId]  = useState('');
+  const [phoneNumber, setPhoneNumber] = useState('');
+  const [phoneCode, setPhoneCode] = useState('');
+  const [twoFactorPassword, setTwoFactorPassword] = useState('');
+  const [authStep, setAuthStep] = useState('phone');
+  const [codeViaApp, setCodeViaApp] = useState(true);
   const [renameFld,  setRenameFld]  = useState(null);
   const [renameVal,  setRenameVal]  = useState('');
   const [deleteFld,  setDeleteFld]  = useState(null);
@@ -86,10 +90,10 @@ export default function Cloud() {
     e.preventDefault();
     if (!newName.trim()) return;
     setBusy(true);
-    const data = await api('/cloud/folder', { name: newName.trim(), channelId: newChanId.trim() });
+    const data = await api('/cloud/folder', { name: newName.trim() });
     setBusy(false);
     if (data.ok) {
-      setShowNew(false); setNewName(''); setNewChanId('');
+      setShowNew(false); setNewName('');
       fetchFolders();
     } else {
       setMsg(data.error || 'Failed to create folder');
@@ -119,15 +123,74 @@ export default function Cloud() {
     fetchFolders();
   };
 
-  const handleConnectTg = async () => {
+  const handleSendCode = async (e) => {
+    e.preventDefault();
     setBusy(true);
-    const data = await api('/profile/connect-telegram', {});
-    setBusy(false);
-    if (data.ok) {
-      fetchTgStatus();
-      setShowSetup(false);
-    } else {
-      setMsg(data.error || 'Failed');
+    setMsg('');
+    try {
+      const data = await api('/cloud/auth/send-code', { phoneNumber });
+      if (data.ok) {
+        setCodeViaApp(data.isCodeViaApp);
+        setAuthStep('code');
+      } else {
+        setMsg(data.error || 'Failed');
+      }
+    } catch (error) {
+      setMsg(error.message || 'Could not send Telegram login code.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyCode = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+    setMsg('');
+    try {
+      const data = await api('/cloud/auth/verify-code', { code: phoneCode });
+      if (data.ok && data.requiresPassword) setAuthStep('password');
+      else if (data.ok) await finishTelegramLogin();
+      else setMsg(data.error || 'Verification failed');
+    } catch (error) {
+      setMsg(error.message || 'Telegram code verification failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyPassword = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+    setMsg('');
+    try {
+      const data = await api('/cloud/auth/verify-password', { password: twoFactorPassword });
+      if (data.ok) await finishTelegramLogin();
+      else setMsg(data.error || '2FA verification failed');
+    } catch (error) {
+      setMsg(error.message || 'Telegram 2FA verification failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const finishTelegramLogin = async () => {
+    await fetchTgStatus();
+    setPhoneCode('');
+    setTwoFactorPassword('');
+    setAuthStep('phone');
+    setShowSetup(false);
+  };
+
+  const handleEnsureStorage = async () => {
+    setBusy(true);
+    try {
+      const data = await api('/cloud/auth/ensure-storage-channel', {});
+      if (data.ok) fetchTgStatus();
+      else setMsg(data.error || 'Could not create the Vinnoflow channel');
+    } catch (error) {
+      setMsg(error.message || 'Could not create the Vinnoflow channel.');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -140,12 +203,12 @@ export default function Cloud() {
       <div className="ph">
         <div>
           <div className="pt"><i className="fas fa-cloud" style={{ marginRight:10, color:'var(--pri)' }} />TG Cloud</div>
-          <div className="ps">Manage files stored in your Telegram channels</div>
+          <div className="ps">Your private Vinnoflow channel plus files imported from your Telegram chats</div>
         </div>
         <div className="ba">
-          <button className="btn bs" onClick={() => setShowSetup(true)}>
+          <button className="btn bs" onClick={() => { setMsg(''); fetchTgStatus(); setShowSetup(true); }}>
             <i className="fas fa-bolt" />
-            {tgStatus.connected ? 'Connected' : 'Setup Telegram'}
+            {tgStatus.connected ? 'Telegram connected' : 'Connect Telegram'}
           </button>
           <button className="btn bp" onClick={() => { setMsg(''); setShowNew(true); }}>
             <i className="fas fa-plus" /> New Folder
@@ -161,8 +224,8 @@ export default function Cloud() {
         }}>
           <i className="fas fa-triangle-exclamation" style={{ fontSize:18 }} />
           <div>
-            <strong>Telegram not configured.</strong>{' '}
-            Go to <a href="/profile" style={{ color:'var(--pri-h)', fontWeight:600 }}>Profile → Telegram</a> to set up your API credentials.
+            <strong>Telegram sign-in is not configured on this server yet.</strong>{' '}
+            Ask your Vinnoflow server administrator to enable it. Users do not need to enter API credentials.
           </div>
         </div>
       )}
@@ -182,7 +245,7 @@ export default function Cloud() {
         <div className="nr">
           <i className="fas fa-folder-open" />
           <div style={{ fontSize:16, fontWeight:600, color:'var(--txt)', marginBottom:8 }}>No folders yet</div>
-          <div style={{ fontSize:13, marginBottom:20 }}>Create a folder to start organising your Telegram files.</div>
+          <div style={{ fontSize:13, marginBottom:20 }}>Create a folder to organise files in your private Vinnoflow channel.</div>
           <button className="btn bp" onClick={() => setShowNew(true)}>
             <i className="fas fa-plus" /> Create First Folder
           </button>
@@ -192,7 +255,7 @@ export default function Cloud() {
           {folders.map(folder => (
             <div
               key={folder.folderId}
-              className="fc"
+              className={`fc${openMenu === folder.folderId ? ' menu-open' : ''}`}
               onClick={() => navToFolder(folder)}
               role="button" tabIndex={0}
               onKeyDown={e => e.key === 'Enter' && navToFolder(folder)}
@@ -220,12 +283,6 @@ export default function Cloud() {
               </div>
               <div className="fi"><i className="fas fa-folder" /></div>
               <div className="fn">{folder.name}</div>
-              {folder.channelId && (
-                <div className="fch" title={folder.channelId}>
-                  <i className="fab fa-telegram" style={{ marginRight:4 }} />
-                  {folder.channelId}
-                </div>
-              )}
             </div>
           ))}
         </div>
@@ -240,13 +297,6 @@ export default function Cloud() {
             <input
               className="fi2" type="text" placeholder="My Folder"
               value={newName} onChange={e => setNewName(e.target.value)} autoFocus required
-            />
-          </div>
-          <div className="fg2">
-            <label className="fl2">Telegram Channel ID <span style={{ color:'var(--txt-d)' }}>(optional)</span></label>
-            <input
-              className="fi2" type="text" placeholder="-100XXXXXXXXXX"
-              value={newChanId} onChange={e => setNewChanId(e.target.value)}
             />
           </div>
           <div style={{ display:'flex', gap:8, marginTop:4 }}>
@@ -292,16 +342,55 @@ export default function Cloud() {
       </Modal>
 
       {/* Setup Telegram Modal */}
-      <Modal open={showSetup} onClose={() => setShowSetup(false)} title="Telegram Connection">
+      <Modal open={showSetup} onClose={() => setShowSetup(false)} title="Telegram User Login">
         {msg && <div className="login-err" style={{ marginBottom:14 }}>{msg}</div>}
         <p style={{ fontSize:13, color:'var(--txt-m)', marginBottom:16, lineHeight:1.6 }}>
-          {tgStatus.connected
-            ? '✅ Telegram is connected and ready.'
-            : 'Connect Telegram to enable file streaming and upload. Make sure your credentials are saved in Profile first.'}
+          {tgStatus.connected && tgStatus.storageReady
+            ? `Telegram is connected${tgStatus.phoneNumber ? ` as ${tgStatus.phoneNumber}` : ''}. Your private Vinnoflow channel is ready and archived.`
+            : !tgStatus.configured
+              ? 'Telegram sign-in is not configured on this Vinnoflow server yet. Contact your server administrator; you do not need API credentials.'
+              : authStep === 'phone'
+                ? 'Enter your phone number in international format. Telegram will send you a login code.'
+                : authStep === 'code'
+                  ? `Enter the code sent by Telegram${codeViaApp ? ' (check your Telegram app)' : ''}.`
+                  : 'Enter your Telegram 2-step verification password.'}
         </p>
-        {!tgStatus.connected && (
-          <button className="btn bp" style={{ width:'100%' }} onClick={handleConnectTg} disabled={busy}>
-            {busy ? <><i className="fas fa-spinner fa-spin" /> Connecting…</> : <><i className="fas fa-bolt" /> Connect Telegram</>}
+        {!tgStatus.connected && tgStatus.configured && authStep === 'phone' && (
+          <form onSubmit={handleSendCode}>
+            <div className="fg2">
+              <label className="fl2">Phone number</label>
+              <input className="fi2" type="tel" value={phoneNumber} onChange={e => setPhoneNumber(e.target.value)} placeholder="+14155552671" autoFocus required />
+            </div>
+            <button type="submit" className="btn bp" style={{ width:'100%' }} disabled={busy}>
+              {busy ? <><i className="fas fa-spinner fa-spin" /> Sending code…</> : 'Send login code'}
+            </button>
+          </form>
+        )}
+        {!tgStatus.connected && authStep === 'code' && (
+          <form onSubmit={handleVerifyCode}>
+            <div className="fg2">
+              <label className="fl2">Telegram code</label>
+              <input className="fi2" inputMode="numeric" autoComplete="one-time-code" value={phoneCode} onChange={e => setPhoneCode(e.target.value)} autoFocus required />
+            </div>
+            <button type="submit" className="btn bp" style={{ width:'100%' }} disabled={busy}>
+              {busy ? <><i className="fas fa-spinner fa-spin" /> Verifying…</> : 'Verify code'}
+            </button>
+          </form>
+        )}
+        {!tgStatus.connected && authStep === 'password' && (
+          <form onSubmit={handleVerifyPassword}>
+            <div className="fg2">
+              <label className="fl2">Telegram 2-step verification password</label>
+              <input className="fi2" type="password" autoComplete="current-password" value={twoFactorPassword} onChange={e => setTwoFactorPassword(e.target.value)} autoFocus required />
+            </div>
+            <button type="submit" className="btn bp" style={{ width:'100%' }} disabled={busy}>
+              {busy ? <><i className="fas fa-spinner fa-spin" /> Verifying…</> : 'Verify password'}
+            </button>
+          </form>
+        )}
+        {tgStatus.connected && !tgStatus.storageReady && (
+          <button className="btn bp" style={{ width:'100%' }} onClick={handleEnsureStorage} disabled={busy}>
+            {busy ? <><i className="fas fa-spinner fa-spin" /> Creating channel…</> : 'Create Vinnoflow storage channel'}
           </button>
         )}
       </Modal>

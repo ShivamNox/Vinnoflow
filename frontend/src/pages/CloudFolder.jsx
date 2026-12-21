@@ -12,28 +12,65 @@ function fmtSize(b) {
 }
 function ext(name) { return (name || '').toLowerCase().split('.').pop(); }
 function fileIcon(name) {
-  const e = ext(name);
-  if (['mp4','mkv','mov','avi','webm'].includes(e)) return { icon: 'fa-film', cls: '' };
-  if (['mp3','m4a','ogg','wav','aac'].includes(e))  return { icon: 'fa-music', cls: '' };
-  if (['jpg','jpeg','png','gif','webp','bmp'].includes(e)) return { icon: 'fa-image', cls: '' };
-  if (['pdf'].includes(e))   return { icon: 'fa-file-pdf', cls: '' };
-  if (['zip','tar','gz','rar','7z'].includes(e)) return { icon: 'fa-file-zipper', cls: '' };
+  const extension = ext(name);
+  if (isVideo(name)) return { icon: 'fa-film', cls: '' };
+  if (isAudio(name)) return { icon: 'fa-music', cls: '' };
+  if (isImage(name)) return { icon: 'fa-image', cls: '' };
+  if (isPdf(name)) return { icon: 'fa-file-pdf', cls: '' };
+  if (['doc','docx','odt'].includes(extension)) return { icon: 'fa-file-word', cls: '' };
+  if (['ppt','pptx','odp'].includes(extension)) return { icon: 'fa-file-powerpoint', cls: '' };
+  if (['zip','tar','gz','rar','7z'].includes(extension)) return { icon: 'fa-file-zipper', cls: '' };
+  if (['md','markdown','txt','csv','json','xml','yaml','yml','log','ini','conf','toml'].includes(extension)) return { icon: 'fa-file-lines', cls: '' };
   return { icon: 'fa-file', cls: '' };
 }
-function isVideo(name) { return ['mp4','mkv','mov','avi','webm'].includes(ext(name)); }
-function isAudio(name) { return ['mp3','m4a','ogg','wav','aac'].includes(ext(name)); }
-function isImage(name) { return ['jpg','jpeg','png','gif','webp','bmp'].includes(ext(name)); }
+function isVideo(name) { return ['mp4','m4v','mkv','mov','avi','webm','ogv','mpeg','mpg','3gp','wmv','flv','ts','mts','m2ts'].includes(ext(name)); }
+function isAudio(name) { return ['mp3','m4a','ogg','wav','aac','flac','opus','oga','amr','wma'].includes(ext(name)); }
+function isImage(name) { return ['jpg','jpeg','png','gif','webp','bmp','avif','apng','svg','ico','tif','tiff','heic','heif','jxl'].includes(ext(name)); }
 function isPdf(name)   { return ext(name) === 'pdf'; }
+function previewKind(name) {
+  const extension = ext(name);
+  if (isVideo(name)) return 'video';
+  if (isImage(name)) return 'image';
+  if (isAudio(name)) return 'audio';
+  if (isPdf(name)) return 'pdf';
+  if (['md','markdown'].includes(extension)) return 'markdown';
+  if (extension === 'docx') return 'docx';
+  if (extension === 'pptx') return 'pptx';
+  if (['txt','text','csv','tsv','json','xml','yaml','yml','log','ini','conf','toml','html','htm','css','js','jsx','ts','tsx','py','java','c','cpp','h','hpp','rs','go','sh','ps1','sql'].includes(extension)) return 'text';
+  return 'unsupported';
+}
+function fileTypeLabel(name) {
+  if (isVideo(name)) return 'Video';
+  if (isAudio(name)) return 'Audio';
+  if (isImage(name)) return 'Image';
+  if (isPdf(name)) return 'PDF';
+  return name?.includes('.') ? ext(name).toUpperCase() : 'File';
+}
 
-function Modal({ open, onClose, title, children, wide }) {
+function Modal({ open, onClose, title, children, wide, className = '', overlayClassName = '' }) {
   if (!open) return null;
   return (
-    <div className="mo open" onClick={e => e.target === e.currentTarget && onClose()}>
-      <div className="md" style={ wide ? { maxWidth:900, width:'95vw', maxHeight:'90vh' } : {}}>
+    <div className={`mo open ${overlayClassName}`} onClick={e => e.target === e.currentTarget && onClose()}>
+      <div className={`md ${className}`} style={ wide ? { maxWidth:900, width:'95vw', maxHeight:'90vh' } : {}}>
         {title && <div className="mdt">{title}</div>}
         <button className="mdc" onClick={onClose}><i className="fas fa-times" /></button>
         {children}
       </div>
+    </div>
+  );
+}
+
+function ChatAvatar({ chat, className = '' }) {
+  const [failed, setFailed] = useState(false);
+  return (
+    <div className={className} style={{
+      width:42, height:42, borderRadius:'50%', overflow:'hidden', flexShrink:0,
+      background:'var(--pri-lo)', display:'flex', alignItems:'center', justifyContent:'center',
+      color:'var(--pri-h)', fontSize:16,
+    }}>
+      {chat.photoUrl && !failed
+        ? <img src={chat.photoUrl} alt="" loading="lazy" onError={() => setFailed(true)} style={{ width:'100%', height:'100%', objectFit:'cover' }} />
+        : <i className="fas fa-user" />}
     </div>
   );
 }
@@ -47,8 +84,11 @@ export default function CloudFolder() {
 
   const [data,    setData]    = useState(null);   // { folder, subfolders, files, breadcrumb, allFolders }
   const [loading, setLoading] = useState(true);
+  const [filesLoading, setFilesLoading] = useState(false);
   const [error,   setError]   = useState('');
   const [busy,    setBusy]    = useState(false);
+  const [filePage, setFilePage] = useState(1);
+  const [fileView, setFileView] = useState('grid');
 
   // Modals
   const [showUpload,       setShowUpload]       = useState(false);
@@ -58,24 +98,38 @@ export default function CloudFolder() {
   const [showRenameFile,   setShowRenameFile]   = useState(false);
   const [showMoveFile,     setShowMoveFile]     = useState(false);
   const [showDeleteFile,   setShowDeleteFile]   = useState(false);
-  const [showVideo,        setShowVideo]        = useState(false);
-  const [showImage,        setShowImage]        = useState(false);
-  const [showAudio,        setShowAudio]        = useState(false);
-  const [showPdf,          setShowPdf]          = useState(false);
+  const [showImport,       setShowImport]       = useState(false);
+  const [showShareModal,   setShowShareModal]   = useState(false);
 
   // Selected items
   const [selFolder, setSelFolder] = useState(null);
   const [selFile,   setSelFile]   = useState(null);
-  const [mediaUrl,  setMediaUrl]  = useState('');
-  const [mediaName, setMediaName] = useState('');
+  const [previewFile, setPreviewFile] = useState(null);
   const [openMenu,  setOpenMenu]  = useState(null);
 
   // New subfolder
   const [subName,   setSubName]   = useState('');
-  const [subChan,   setSubChan]   = useState('');
+  const [sourceChats, setSourceChats] = useState([]);
+  const [sourceMessages, setSourceMessages] = useState([]);
+  const [selectedChat, setSelectedChat] = useState('');
+  const [selectedMessageIds, setSelectedMessageIds] = useState([]);
+  const [chatsLoading, setChatsLoading] = useState(false);
+  const [loadingMoreChats, setLoadingMoreChats] = useState(false);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [loadingMoreMessages, setLoadingMoreMessages] = useState(false);
+  const [hasMoreChats, setHasMoreChats] = useState(false);
+  const [nextChatCursor, setNextChatCursor] = useState('');
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const [nextMessageOffset, setNextMessageOffset] = useState(0);
+  const [importBatchActive, setImportBatchActive] = useState(false);
+  const [importProgress, setImportProgress] = useState({});
   const [renameVal, setRenameVal] = useState('');
   const [moveFolder, setMoveFolder] = useState('');
   const [modalMsg,  setModalMsg]  = useState('');
+  const [shareUrl, setShareUrl] = useState('');
+  const [shareBusy, setShareBusy] = useState(false);
+  const [shareError, setShareError] = useState('');
+  const [shareNotice, setShareNotice] = useState('');
 
   // Upload — dual-phase progress, now across a batch of files
   const [uploadActive,   setUploadActive]   = useState(false);
@@ -94,19 +148,38 @@ export default function CloudFolder() {
 
   const menuRef  = useRef(null);
   const fabTimer = useRef(null);
+  const loadedFolderPath = useRef('');
 
-  const fetchFolder = useCallback(async () => {
-    setLoading(true); setError('');
+  const fetchFolder = useCallback(async (page = 1) => {
+    const isInitialLoad = loadedFolderPath.current !== folderPath;
+    if (isInitialLoad) setLoading(true);
+    else setFilesLoading(true);
+    setError('');
     try {
-      const res  = await fetch(`/api/cloud/folder-data/${folderPath}`, { credentials: 'include' });
+      const res  = await fetch(`/api/cloud/folder-data/${folderPath}?page=${page}`, { credentials: 'include' });
       const json = await res.json();
       if (!json.ok) throw new Error(json.error || 'Failed to load folder');
       setData(json);
-    } catch (e) { setError(e.message); }
-    setLoading(false);
+      setFilePage(json.page || page);
+      loadedFolderPath.current = folderPath;
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+      setFilesLoading(false);
+    }
   }, [folderPath]);
 
-  useEffect(() => { fetchFolder(); }, [fetchFolder]);
+  useEffect(() => {
+    setFilePage(1);
+    fetchFolder(1);
+  }, [fetchFolder]);
+
+  const changeFilePage = (page) => {
+    if (filesLoading || page < 1 || page > (data?.totalPages || 1)) return;
+    setFilePage(page);
+    fetchFolder(page);
+  };
 
   useEffect(() => {
     const close = (e) => {
@@ -144,12 +217,228 @@ export default function CloudFolder() {
     const res = await post('/cloud/folder', {
       name: subName.trim(),
       parentId: data?.folder?.folderId,
-      channelId: subChan.trim(),
     });
     setBusy(false);
-    if (res.ok) { setShowNewSub(false); setSubName(''); setSubChan(''); fetchFolder(); }
+    if (res.ok) { setShowNewSub(false); setSubName(''); fetchFolder(filePage); }
     else { setModalMsg(res.error || 'Failed'); }
   };
+
+  const loadSourceChats = async (cursor = '', append = false) => {
+    if (append) setLoadingMoreChats(true);
+    else setChatsLoading(true);
+    try {
+      const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
+      const response = await fetch(`/api/cloud/source-chats${query}`, { credentials: 'include' });
+      const result = await response.json();
+      if (!response.ok || !result.ok) throw new Error(result.error || 'Could not load Telegram chats.');
+      setSourceChats(current => append ? [...current, ...(result.chats || [])] : (result.chats || []));
+      setHasMoreChats(Boolean(result.hasMore));
+      setNextChatCursor(result.nextCursor || '');
+    } catch (error) {
+      setModalMsg(error.message);
+    } finally {
+      setChatsLoading(false);
+      setLoadingMoreChats(false);
+    }
+  };
+
+  const openImport = async () => {
+    setShowImport(true);
+    setModalMsg('');
+    setSelectedChat('');
+    setSelectedMessageIds([]);
+    setImportProgress({});
+    setSourceChats([]);
+    setSourceMessages([]);
+    setHasMoreMessages(false);
+    setNextMessageOffset(0);
+    setHasMoreChats(false);
+    setNextChatCursor('');
+    await loadSourceChats();
+  };
+
+  const loadSourceMessages = async (peerId, offsetId = 0, append = false) => {
+    if (append) setLoadingMoreMessages(true);
+    else setMessagesLoading(true);
+    try {
+      const folderId = encodeURIComponent(data?.folder?.folderId || '');
+      const query = new URLSearchParams({ folderId });
+      if (offsetId) query.set('offsetId', String(offsetId));
+      const response = await fetch(
+        `/api/cloud/source-chats/${encodeURIComponent(peerId)}/messages?${query.toString()}`,
+        { credentials: 'include' },
+      );
+      const result = await response.json();
+      if (!response.ok || !result.ok) throw new Error(result.error || 'Could not load chat files.');
+      setSourceMessages(current => append ? [...current, ...(result.messages || [])] : (result.messages || []));
+      setHasMoreMessages(Boolean(result.hasMore));
+      setNextMessageOffset(result.nextOffsetId || 0);
+    } catch (error) {
+      setModalMsg(error.message);
+    } finally {
+      setMessagesLoading(false);
+      setLoadingMoreMessages(false);
+    }
+  };
+
+  const selectSourceChat = async (peerId) => {
+    setSelectedChat(peerId);
+    setSourceMessages([]);
+    setSelectedMessageIds([]);
+    setImportProgress({});
+    setModalMsg('');
+    setHasMoreMessages(false);
+    setNextMessageOffset(0);
+    if (!peerId) return;
+    await loadSourceMessages(peerId);
+  };
+
+  const loadMoreChatsOnScroll = (event) => {
+    const element = event.currentTarget;
+    if (
+      hasMoreChats &&
+      !chatsLoading &&
+      !loadingMoreChats &&
+      element.scrollHeight - element.scrollTop - element.clientHeight < 60
+    ) loadSourceChats(nextChatCursor, true);
+  };
+
+  const loadMoreMessagesOnScroll = (event) => {
+    const element = event.currentTarget;
+    if (
+      selectedChat &&
+      hasMoreMessages &&
+      !messagesLoading &&
+      !loadingMoreMessages &&
+      element.scrollHeight - element.scrollTop - element.clientHeight < 60
+    ) loadSourceMessages(selectedChat, nextMessageOffset, true);
+  };
+
+  const toggleSourceMessage = (messageId) => {
+    if (importBatchActive) return;
+    if (selectedMessageIds.includes(messageId)) {
+      setSelectedMessageIds(current => current.filter(id => id !== messageId));
+      setModalMsg('');
+      return;
+    }
+    if (selectedMessageIds.length >= 20) {
+      setModalMsg('You can select up to 20 files at a time.');
+      return;
+    }
+    setSelectedMessageIds(current => [...current, messageId]);
+    setModalMsg('');
+  };
+
+  const handleImportMessages = async (requestedMessageIds = selectedMessageIds) => {
+    if (!selectedChat || importBatchActive || !requestedMessageIds.length) return;
+    const messageIds = [...new Set(requestedMessageIds.map(Number))];
+    if (messageIds.length > 20) {
+      setModalMsg('You can import up to 20 files at a time.');
+      return;
+    }
+
+    setImportBatchActive(true);
+    setImportProgress({});
+    setModalMsg('');
+    let importedAny = false;
+    let batchCompleted = false;
+    const importedIds = new Set();
+    const processEvent = event => {
+      const messageId = Number(event.messageId);
+      if (event.phase === 'file_start') {
+        setImportProgress(current => ({
+          ...current,
+          [messageId]: { status: 'active', mode: 'forward', downloadPercent: 0, uploadPercent: 0 },
+        }));
+      } else if (event.phase === 'file_mode') {
+        setImportProgress(current => ({
+          ...current,
+          [messageId]: { ...current[messageId], mode: event.mode },
+        }));
+      } else if (event.phase === 'file_progress') {
+        setImportProgress(current => ({
+          ...current,
+          [messageId]: {
+            ...current[messageId],
+            status: 'active',
+            [event.stage === 'download' ? 'downloadPercent' : 'uploadPercent']: event.percent,
+          },
+        }));
+      } else if (event.phase === 'file_complete') {
+        importedAny = true;
+        importedIds.add(messageId);
+        setSourceMessages(current => current.map(message =>
+          message.id === messageId ? { ...message, imported: true } : message
+        ));
+        setSelectedMessageIds(current => current.filter(id => id !== messageId));
+        setImportProgress(current => ({
+          ...current,
+          [messageId]: { ...current[messageId], status: 'done' },
+        }));
+      } else if (event.phase === 'file_error') {
+        setImportProgress(current => ({
+          ...current,
+          [messageId]: { ...current[messageId], status: 'error', error: event.error },
+        }));
+        setModalMsg(`${event.error || 'Could not import this Telegram file.'}`);
+      } else if (event.phase === 'batch_complete') {
+        batchCompleted = true;
+        if (event.failedCount) {
+          setModalMsg(`${event.successCount} file(s) imported; ${event.failedCount} failed. Select failed files to retry.`);
+        }
+      }
+    };
+
+    try {
+      const response = await fetch('/cloud/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+        folderId: data?.folder?.folderId,
+        peerId: selectedChat,
+          messageIds,
+        }),
+      });
+      if (!response.ok) {
+        const result = await response.json();
+        throw new Error(result.error || 'Could not import Telegram files.');
+      }
+      if (!response.body) throw new Error('Import progress is not available in this browser.');
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      const consumeEvents = flush => {
+        const blocks = buffer.split(/\r?\n\r?\n/);
+        buffer = flush ? '' : blocks.pop() || '';
+        for (const block of blocks) {
+          const dataLine = block.split(/\r?\n/).find(line => line.startsWith('data: '));
+          if (dataLine) processEvent(JSON.parse(dataLine.slice(6)));
+        }
+      };
+      while (true) {
+        const { value, done } = await reader.read();
+        buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+        consumeEvents(done);
+        if (done) break;
+      }
+      if (!batchCompleted) throw new Error('Import stream ended before the batch completed.');
+    } catch (error) {
+      setModalMsg(error.message || 'Could not import Telegram files.');
+    } finally {
+      setImportBatchActive(false);
+      if (importedAny) {
+        fetchFolder(filePage);
+        await loadSourceMessages(selectedChat);
+        setSourceMessages(current => current.map(message =>
+          importedIds.has(message.id) ? { ...message, imported: true } : message
+        ));
+      }
+    }
+  };
+
+  const handleImportMessage = message => handleImportMessages([message.id]);
 
   const handleRenameFolder = async (e) => {
     e.preventDefault();
@@ -157,7 +446,7 @@ export default function CloudFolder() {
     setModalMsg(''); setBusy(true);
     const res = await post('/cloud/folder/rename', { folderId: selFolder?.folderId, newName: renameVal.trim() });
     setBusy(false);
-    if (res.ok) { setShowRenameFolder(false); fetchFolder(); }
+    if (res.ok) { setShowRenameFolder(false); fetchFolder(filePage); }
     else { setModalMsg(res.error || 'Failed'); }
   };
 
@@ -167,7 +456,7 @@ export default function CloudFolder() {
     await post('/cloud/folder/delete', { folderId: selFolder.folderId });
     setBusy(false);
     setShowDeleteFolder(false);
-    fetchFolder();
+    fetchFolder(filePage);
   };
 
   // ── File ops ─────────────────────────────────────────────────────────────────
@@ -178,7 +467,7 @@ export default function CloudFolder() {
     // Use uniqueId — fileId may be empty for bot/upload-saved files
     const res = await post('/cloud/file/rename', { uniqueId: selFile?.uniqueId, newFilename: renameVal.trim() });
     setBusy(false);
-    if (res.ok) { setShowRenameFile(false); fetchFolder(); }
+    if (res.ok) { setShowRenameFile(false); fetchFolder(filePage); }
     else { setModalMsg(res.error || 'Failed'); }
   };
 
@@ -188,7 +477,7 @@ export default function CloudFolder() {
     setModalMsg(''); setBusy(true);
     const res = await post('/cloud/file/move', { uniqueId: selFile?.uniqueId, newFolderId: moveFolder });
     setBusy(false);
-    if (res.ok) { setShowMoveFile(false); fetchFolder(); }
+    if (res.ok) { setShowMoveFile(false); fetchFolder(filePage); }
     else { setModalMsg(res.error || 'Failed'); }
   };
 
@@ -198,24 +487,41 @@ export default function CloudFolder() {
     await post('/cloud/file/delete', { uniqueId: selFile.uniqueId });
     setBusy(false);
     setShowDeleteFile(false);
-    fetchFolder();
+    fetchFolder(filePage);
   };
 
   const handleShare = async (file) => {
+    setShowShareModal(true);
+    setShareUrl('');
+    setShareError('');
+    setShareNotice('');
+    setShareBusy(true);
     try {
-      const res  = await fetch('/cloud/share', {
+      const response = await fetch('/cloud/share', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify({ uniqueId: file.uniqueId }),
       });
-      const data = await res.json();
-      if (data.url) {
-        const shareUrl = `${window.location.origin}${data.url}`;
-        await navigator.clipboard.writeText(shareUrl);
-        alert(`Share link copied!\n${shareUrl}`);
+      const result = await response.json();
+      if (!response.ok || !result.url) {
+        throw new Error(result.error || 'Could not create a public share link.');
       }
-    } catch (e) { alert('Failed to create share link: ' + e.message); }
+      setShareUrl(new URL(result.url, window.location.origin).toString());
+    } catch (error) {
+      setShareError(error.message || 'Could not create a public share link.');
+    } finally {
+      setShareBusy(false);
+    }
+  };
+
+  const copyShareLink = async () => {
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setShareNotice('Link copied to clipboard.');
+    } catch {
+      setShareNotice('Clipboard access is unavailable. Select the link above and copy it manually.');
+    }
   };
 
   // ── Upload — dual-phase real progress, multi-file batch ─────────────────────
@@ -295,8 +601,10 @@ export default function CloudFolder() {
               setTgPct(100); setUploadDone(true);
               if (ev.failedCount) {
                 setUploadError(`${ev.failedCount} of ${ev.totalFiles} file(s) failed: ${(ev.failures || []).join(', ')}`);
+              } else {
+                setShowUpload(false);
               }
-              fetchFolder();
+              fetchFolder(filePage);
             } else if (ev.phase === 'error') {
               gotError = true;
               setUploadError(ev.message || 'Upload failed');
@@ -327,7 +635,8 @@ export default function CloudFolder() {
           if (!gotComplete) {
             // No explicit complete event but request succeeded — treat as done
             setTgPct(100); setUploadDone(true);
-            fetchFolder();
+            setShowUpload(false);
+            fetchFolder(filePage);
           }
         }
       } else if (!gotError) {
@@ -346,25 +655,62 @@ export default function CloudFolder() {
 
   // ── Media open ───────────────────────────────────────────────────────────────
   const openFile = (file) => {
-    const url = `/stream/${file.uniqueId}`;
-    if (isVideo(file.filename)) {
-      setMediaUrl(url); setMediaName(file.filename); setShowVideo(true);
-    } else if (isAudio(file.filename)) {
-      setMediaUrl(url); setMediaName(file.filename); setShowAudio(true);
-    } else if (isImage(file.filename)) {
-      setMediaUrl(url); setMediaName(file.filename); setShowImage(true);
-    } else if (isPdf(file.filename)) {
-      setMediaUrl(url); setMediaName(file.filename); setShowPdf(true);
-    } else {
-      window.open(`/download/${encodeURIComponent(file.filename)}?uniqueId=${file.uniqueId}`, '_blank');
-    }
+    setPreviewFile(file);
   };
 
   // ── Render ───────────────────────────────────────────────────────────────────
   const { folder, subfolders = [], files = [], breadcrumb = [], allFolders = [] } = data || {};
+  const selectedSourceChat = sourceChats.find(chat => chat.peerId === selectedChat);
+  const activeImportEntry = Object.entries(importProgress).find(([, progress]) => progress.status === 'active');
+  const activeImportProgress = activeImportEntry?.[1];
+  const activeImportMessage = activeImportEntry
+    ? sourceMessages.find(message => message.id === Number(activeImportEntry[0]))
+    : null;
+  const filesTotal = data?.filesTotal ?? files.length;
+  const totalPages = data?.totalPages ?? 1;
+  const pageSize = data?.pageSize ?? 20;
 
-  const videos = files.filter(f => isVideo(f.filename));
-  const others = files.filter(f => !isVideo(f.filename));
+  const renderFileMenu = (file) => (
+    <div className="cloud-file-menu" onClick={e => e.stopPropagation()}>
+      <button
+        className="fmb"
+        aria-label={`Actions for ${file.filename}`}
+        aria-expanded={openMenu === file.uniqueId}
+        onClick={() => setOpenMenu(openMenu === file.uniqueId ? null : file.uniqueId)}
+      >
+        <i className="fas fa-ellipsis-v" />
+      </button>
+      <div className={`dm${openMenu === file.uniqueId ? ' open' : ''}`}>
+        <button className="di" onClick={() => { openFile(file); setOpenMenu(null); }}>
+          <i className={`fas ${isVideo(file.filename) ? 'fa-play' : 'fa-eye'}`} /> Open
+        </button>
+        <button className="di" onClick={() => {
+          window.open(`/download/${encodeURIComponent(file.filename)}?uniqueId=${file.uniqueId}`, '_blank');
+          setOpenMenu(null);
+        }}>
+          <i className="fas fa-download" /> Download
+        </button>
+        <button className="di" onClick={() => { handleShare(file); setOpenMenu(null); }}>
+          <i className="fas fa-share-nodes" /> Share
+        </button>
+        <button className="di" onClick={() => {
+          setSelFile(file); setRenameVal(file.filename); setOpenMenu(null); setShowRenameFile(true);
+        }}>
+          <i className="fas fa-pencil" /> Rename
+        </button>
+        <button className="di" onClick={() => {
+          setSelFile(file); setMoveFolder(data.folder.folderId); setOpenMenu(null); setShowMoveFile(true);
+        }}>
+          <i className="fas fa-folder-open" /> Move
+        </button>
+        <button className="di dng" onClick={() => {
+          setSelFile(file); setOpenMenu(null); setShowDeleteFile(true);
+        }}>
+          <i className="fas fa-trash" /> Delete
+        </button>
+      </div>
+    </div>
+  );
 
   return (
     <Layout activeNav="/cloud">
@@ -389,11 +735,14 @@ export default function CloudFolder() {
         <div className="ph">
           <div>
             <div className="pt"><i className="fas fa-folder-open" style={{ marginRight:10, color:'var(--pri)' }} />{folder.name}</div>
-            <div className="ps">{subfolders.length} subfolder{subfolders.length !== 1 ? 's' : ''} · {files.length} file{files.length !== 1 ? 's' : ''}</div>
+            <div className="ps">{subfolders.length} subfolder{subfolders.length !== 1 ? 's' : ''} · {filesTotal} file{filesTotal !== 1 ? 's' : ''}</div>
           </div>
           <div className="ba">
             <button className="btn bs" onClick={() => { setModalMsg(''); setShowNewSub(true); }}>
               <i className="fas fa-folder-plus" /> New Subfolder
+            </button>
+            <button className="btn bs" onClick={openImport}>
+              <i className="fab fa-telegram" /> Import from Telegram
             </button>
             <button className="btn bp" onClick={() => { setUploadActive(false); setUploadDone(false); setUploadError(''); setSrvPct(0); setSrvDone(false); setTgPct(0); setTgLabel(''); setTgStarted(false); setUploadFileName(''); setBatchFiles([]); setBatchIndex(0); setBatchTotal(0); setShowUpload(true); }}>
               <i className="fas fa-upload" /> Upload Files
@@ -411,179 +760,222 @@ export default function CloudFolder() {
 
       {!loading && !error && (
         <div ref={menuRef}>
-          {/* Subfolders */}
-          {subfolders.length > 0 && (
-            <>
-              <div className="st">Subfolders</div>
-              <div className="fg">
-                {subfolders.map(sf => (
-                  <div
-                    key={sf.folderId}
-                    className="fc"
-                    onClick={() => navigate(`/cloud/folder/${folderPath}/${encodeURIComponent(sf.name)}`)}
-                    role="button" tabIndex={0}
-                    onKeyDown={e => e.key === 'Enter' && navigate(`/cloud/folder/${folderPath}/${encodeURIComponent(sf.name)}`)}
-                  >
-                    <div style={{ position:'absolute', top:10, right:10, zIndex:10 }} onClick={e => e.stopPropagation()}>
-                      <button className="fmb" onClick={() => setOpenMenu(openMenu === sf.folderId ? null : sf.folderId)}>
-                        <i className="fas fa-ellipsis-v" />
+          {(subfolders.length > 0 || filesTotal > 0) && (
+            <section className="cloud-folder-files" aria-busy={filesLoading}>
+              <div className="cloud-files-toolbar">
+                <div>
+                  <div className="st">Contents</div>
+                  <div className="cloud-files-count">
+                    {subfolders.length + filesTotal} item{subfolders.length + filesTotal !== 1 ? 's' : ''}
+                    {subfolders.length > 0 && filesTotal > 0
+                      ? ` · ${subfolders.length} folder${subfolders.length !== 1 ? 's' : ''}, ${filesTotal} file${filesTotal !== 1 ? 's' : ''}`
+                      : ''}
+                  </div>
+                </div>
+                <div className="cloud-view-toggle" role="group" aria-label="Contents layout">
+                  <button
+                    type="button"
+                    className={fileView === 'grid' ? 'active' : ''}
+                    aria-label="Grid view"
+                    aria-pressed={fileView === 'grid'}
+                    onClick={() => setFileView('grid')}
+                  ><i className="fas fa-border-all" /></button>
+                  <button
+                    type="button"
+                    className={fileView === 'list' ? 'active' : ''}
+                    aria-label="List view"
+                    aria-pressed={fileView === 'list'}
+                    onClick={() => setFileView('list')}
+                  ><i className="fas fa-list" /></button>
+                </div>
+              </div>
+
+              {filesLoading && <div className="cloud-files-loading"><i className="fas fa-spinner fa-spin" /> Loading page…</div>}
+
+              {fileView === 'grid' ? (
+                <div className="cloud-file-grid">
+                  {subfolders.map(sf => (
+                    <article
+                      key={sf.folderId}
+                      className={`cloud-folder-card${openMenu === sf.folderId ? ' menu-open' : ''}`}
+                    >
+                      <button
+                        type="button"
+                        className="cloud-folder-card-open"
+                        onClick={() => navigate(`/cloud/folder/${folderPath}/${encodeURIComponent(sf.name)}`)}
+                        aria-label={`Open folder ${sf.name}`}
+                      >
+                        <span className="cloud-folder-card-icon"><i className="fas fa-folder" /></span>
+                        <span className="cloud-file-name" title={sf.name}>{sf.name}</span>
+                        <span className="cloud-folder-card-label">Folder</span>
                       </button>
-                      <div className={`dm${openMenu === sf.folderId ? ' open' : ''}`}>
-                        <button className="di" onClick={() => { setSelFolder(sf); setRenameVal(sf.name); setOpenMenu(null); setShowRenameFolder(true); }}>
-                          <i className="fas fa-pencil" /> Rename
-                        </button>
-                        <button className="di dng" onClick={() => { setSelFolder(sf); setOpenMenu(null); setShowDeleteFolder(true); }}>
-                          <i className="fas fa-trash" /> Delete
-                        </button>
-                      </div>
-                    </div>
-                    <div className="fi"><i className="fas fa-folder" /></div>
-                    <div className="fn">{sf.name}</div>
-                  </div>
-                ))}
-              </div>
-            </>
-          )}
-
-          {/* Videos */}
-          {videos.length > 0 && (
-            <>
-              <div className="st">Videos</div>
-              <div className="vg">
-                {videos.map(file => (
-                  <div key={file.uniqueId} className="vc">
-                    <div className="vt" onClick={() => openFile(file)}>
-                      {file.thumbId
-                        ? <ThumbImg thumbId={file.thumbId} />
-                        : <div style={{ fontSize:36, color:'var(--pri)' }}><i className="fas fa-film" /></div>
-                      }
-                      <div className="po"><i className="fas fa-circle-play" /></div>
-                      {file.size && <div className="vs">{fmtSize(file.size)}</div>}
-                    </div>
-                    <div className="vi">
-                      <div className="vn" onClick={() => openFile(file)}>{file.filename}</div>
-                      <div className="vm">
-                        <span className="stb"><i className="fas fa-film" /> Video</span>
-                        {file.size && <span>{fmtSize(file.size)}</span>}
-                        <div style={{ marginLeft:'auto', display:'flex', gap:6 }} onClick={e => e.stopPropagation()}>
-                          <button className="fmb" onClick={() => setOpenMenu(openMenu === file.uniqueId ? null : file.uniqueId)}>
-                            <i className="fas fa-ellipsis-v" />
-                          </button>
-                          <div className={`dm${openMenu === file.uniqueId ? ' open' : ''}`}>
-                            <button className="di" onClick={() => { openFile(file); setOpenMenu(null); }}>
-                              <i className="fas fa-play" /> Play
-                            </button>
-                            <button className="di" onClick={() => { window.open(`/download/${encodeURIComponent(file.filename)}?uniqueId=${file.uniqueId}`, '_blank'); setOpenMenu(null); }}>
-                              <i className="fas fa-download" /> Download
-                            </button>
-                            <button className="di" onClick={() => { handleShare(file); setOpenMenu(null); }}>
-                              <i className="fas fa-share-nodes" /> Share
-                            </button>
-                            <button className="di" onClick={() => { setSelFile(file); setRenameVal(file.filename); setOpenMenu(null); setShowRenameFile(true); }}>
-                              <i className="fas fa-pencil" /> Rename
-                            </button>
-                            <button className="di" onClick={() => { setSelFile(file); setMoveFolder(data.folder.folderId); setOpenMenu(null); setShowMoveFile(true); }}>
-                              <i className="fas fa-folder-open" /> Move
-                            </button>
-                            <button className="di dng" onClick={() => { setSelFile(file); setOpenMenu(null); setShowDeleteFile(true); }}>
-                              <i className="fas fa-trash" /> Delete
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </>
-          )}
-
-          {/* Other files */}
-          {others.length > 0 && (
-            <>
-              <div className="st">Files</div>
-              <div className="fl">
-                {others.map(file => {
-                  const fi = fileIcon(file.filename);
-                  return (
-                    <div key={file.uniqueId} className="fit">
-                      <span className="fic"><i className={`fas ${fi.icon}`} /></span>
-                      <span className="fnm" onClick={() => openFile(file)}>{file.filename}</span>
-                      {file.size && <span className="fsz">{fmtSize(file.size)}</span>}
-                      <div style={{ position:'relative', flexShrink:0 }} onClick={e => e.stopPropagation()}>
-                        <button className="fmb" onClick={() => setOpenMenu(openMenu === file.uniqueId ? null : file.uniqueId)}>
-                          <i className="fas fa-ellipsis-v" />
-                        </button>
-                        <div className={`dm${openMenu === file.uniqueId ? ' open' : ''}`} style={{ right:0 }}>
-                          {(isImage(file.filename) || isPdf(file.filename) || isAudio(file.filename)) && (
-                            <button className="di" onClick={() => { openFile(file); setOpenMenu(null); }}>
-                              <i className="fas fa-eye" /> Preview
-                            </button>
-                          )}
-                          <button className="di" onClick={() => { window.open(`/download/${encodeURIComponent(file.filename)}?uniqueId=${file.uniqueId}`, '_blank'); setOpenMenu(null); }}>
-                            <i className="fas fa-download" /> Download
-                          </button>
-                          <button className="di" onClick={() => { handleShare(file); setOpenMenu(null); }}>
-                            <i className="fas fa-share-nodes" /> Share
-                          </button>
-                          <button className="di" onClick={() => { setSelFile(file); setRenameVal(file.filename); setOpenMenu(null); setShowRenameFile(true); }}>
+                      <div className="cloud-folder-card-menu" onClick={event => event.stopPropagation()}>
+                        <button
+                          type="button"
+                          className="fmb"
+                          aria-label={`Actions for ${sf.name}`}
+                          aria-expanded={openMenu === sf.folderId}
+                          onClick={() => setOpenMenu(openMenu === sf.folderId ? null : sf.folderId)}
+                        ><i className="fas fa-ellipsis-v" /></button>
+                        <div className={`dm${openMenu === sf.folderId ? ' open' : ''}`}>
+                          <button className="di" onClick={() => { setSelFolder(sf); setRenameVal(sf.name); setOpenMenu(null); setShowRenameFolder(true); }}>
                             <i className="fas fa-pencil" /> Rename
                           </button>
-                          <button className="di" onClick={() => { setSelFile(file); setMoveFolder(data.folder.folderId); setOpenMenu(null); setShowMoveFile(true); }}>
-                            <i className="fas fa-folder-open" /> Move
+                          <button className="di dng" onClick={() => { setSelFolder(sf); setOpenMenu(null); setShowDeleteFolder(true); }}>
+                            <i className="fas fa-trash" /> Delete
                           </button>
-                          <button className="di dng" onClick={() => { setSelFile(file); setOpenMenu(null); setShowDeleteFile(true); }}>
+                        </div>
+                      </div>
+                    </article>
+                  ))}
+                  {files.map(file => (
+                    <article
+                      key={file.uniqueId}
+                      className={`cloud-file-card${openMenu === file.uniqueId ? ' menu-open' : ''}`}
+                    >
+                      <button type="button" className="cloud-file-preview" onClick={() => openFile(file)} aria-label={`Open ${file.filename}`}>
+                        <FileThumbnail file={file} />
+                        {isVideo(file.filename) && <span className="cloud-file-play"><i className="fas fa-circle-play" /></span>}
+                        {file.size > 0 && <span className="cloud-file-size">{fmtSize(file.size)}</span>}
+                      </button>
+                      <div className="cloud-file-card-info">
+                        <button type="button" className="cloud-file-name" title={file.filename} onClick={() => openFile(file)}>
+                          {file.filename}
+                        </button>
+                        <div className="cloud-file-card-meta">
+                          <span>{fileTypeLabel(file.filename)}</span>
+                          {renderFileMenu(file)}
+                        </div>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              ) : (
+                <div className="cloud-file-list">
+                  {subfolders.map(sf => (
+                    <div
+                      key={sf.folderId}
+                      className={`cloud-folder-row${openMenu === sf.folderId ? ' menu-open' : ''}`}
+                    >
+                      <button
+                        type="button"
+                        className="cloud-folder-list-icon"
+                        onClick={() => navigate(`/cloud/folder/${folderPath}/${encodeURIComponent(sf.name)}`)}
+                        aria-label={`Open folder ${sf.name}`}
+                      ><i className="fas fa-folder" /></button>
+                      <button
+                        type="button"
+                        className="cloud-file-row-name"
+                        title={sf.name}
+                        onClick={() => navigate(`/cloud/folder/${folderPath}/${encodeURIComponent(sf.name)}`)}
+                      >{sf.name}</button>
+                      <span className="cloud-folder-row-label">Folder</span>
+                      <div className="cloud-folder-row-menu" onClick={event => event.stopPropagation()}>
+                        <button
+                          type="button"
+                          className="fmb"
+                          aria-label={`Actions for ${sf.name}`}
+                          aria-expanded={openMenu === sf.folderId}
+                          onClick={() => setOpenMenu(openMenu === sf.folderId ? null : sf.folderId)}
+                        ><i className="fas fa-ellipsis-v" /></button>
+                        <div className={`dm${openMenu === sf.folderId ? ' open' : ''}`}>
+                          <button className="di" onClick={() => { setSelFolder(sf); setRenameVal(sf.name); setOpenMenu(null); setShowRenameFolder(true); }}>
+                            <i className="fas fa-pencil" /> Rename
+                          </button>
+                          <button className="di dng" onClick={() => { setSelFolder(sf); setOpenMenu(null); setShowDeleteFolder(true); }}>
                             <i className="fas fa-trash" /> Delete
                           </button>
                         </div>
                       </div>
                     </div>
-                  );
-                })}
-              </div>
-            </>
+                  ))}
+                  {files.map(file => (
+                    <div
+                      key={file.uniqueId}
+                      className={`cloud-file-row${openMenu === file.uniqueId ? ' menu-open' : ''}`}
+                    >
+                      <button type="button" className="cloud-file-list-preview" onClick={() => openFile(file)} aria-label={`Open ${file.filename}`}>
+                        <FileThumbnail file={file} />
+                      </button>
+                      <button type="button" className="cloud-file-row-name" title={file.filename} onClick={() => openFile(file)}>
+                        {file.filename}
+                      </button>
+                      <span className="cloud-file-row-type">{fileTypeLabel(file.filename)}</span>
+                      <span className="cloud-file-row-size">{fmtSize(file.size)}</span>
+                      {renderFileMenu(file)}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {filesTotal > 0 && totalPages > 1 && (
+                <nav className="cloud-pagination" aria-label="File pages">
+                  <span>
+                    Showing {(filePage - 1) * pageSize + 1}–{Math.min(filePage * pageSize, filesTotal)} of {filesTotal}
+                  </span>
+                  <div className="cloud-pagination-controls">
+                    <button type="button" className="btn bs" disabled={filePage <= 1 || filesLoading} onClick={() => changeFilePage(filePage - 1)}>
+                      <i className="fas fa-chevron-left" /> Previous
+                    </button>
+                    <span>Page {filePage} of {totalPages}</span>
+                    <button type="button" className="btn bs" disabled={filePage >= totalPages || filesLoading} onClick={() => changeFilePage(filePage + 1)}>
+                      Next <i className="fas fa-chevron-right" />
+                    </button>
+                  </div>
+                </nav>
+              )}
+            </section>
           )}
 
-          {subfolders.length === 0 && files.length === 0 && (
-            <div className="nr">
-              <i className="fas fa-folder-open" />
-              <div style={{ fontSize:16, fontWeight:600, color:'var(--txt)', marginBottom:8 }}>Folder is empty</div>
-              <div style={{ fontSize:13, marginBottom:20 }}>Upload files or create subfolders to get started.</div>
-              <button className="btn bp" onClick={() => { setUploadActive(false); setUploadDone(false); setUploadError(''); setSrvPct(0); setSrvDone(false); setTgPct(0); setTgLabel(''); setTgStarted(false); setUploadFileName(''); setBatchFiles([]); setBatchIndex(0); setBatchTotal(0); setShowUpload(true); }}>
-                <i className="fas fa-upload" /> Upload Files
-              </button>
+          {subfolders.length === 0 && filesTotal === 0 && (
+            <div className="cloud-empty-state">
+              <div className="cloud-empty-illustration" aria-hidden="true">
+                <i className="fas fa-folder-open" />
+                <span><i className="fas fa-plus" /></span>
+              </div>
+              <div className="cloud-empty-copy">
+                <span className="cloud-empty-eyebrow">A fresh start</span>
+                <h2>This folder is empty</h2>
+                <p>Add files here or organize them into a new subfolder. Your uploads will appear here.</p>
+              </div>
+              <div className="cloud-empty-actions">
+                <button className="btn bp" onClick={() => { setUploadActive(false); setUploadDone(false); setUploadError(''); setSrvPct(0); setSrvDone(false); setTgPct(0); setTgLabel(''); setTgStarted(false); setUploadFileName(''); setBatchFiles([]); setBatchIndex(0); setBatchTotal(0); setShowUpload(true); }}>
+                  <i className="fas fa-upload" /> Upload files
+                </button>
+                <button className="btn bs" onClick={() => { setModalMsg(''); setShowNewSub(true); }}>
+                  <i className="fas fa-folder-plus" /> New subfolder
+                </button>
+                <button className="btn bs" onClick={openImport}>
+                  <i className="fab fa-telegram" /> Import from Telegram
+                </button>
+              </div>
             </div>
           )}
         </div>
       )}
 
       {/* ── Upload Modal ── */}
-      <Modal open={showUpload} onClose={() => setShowUpload(false)} title="Upload Files">
+      <Modal open={showUpload} onClose={() => setShowUpload(false)} title="Upload Files" className="upload-modal">
         <form onSubmit={handleUpload}>
           <div className="fg2">
-            <label className="fl2">Select File(s)</label>
+            <label className="fl2" htmlFor="upload-files">Choose files</label>
             <input
               ref={fileInput}
+              id="upload-files"
               type="file"
               multiple
-              className="fi2"
-              style={{ padding:'6px 10px', cursor:'pointer' }}
+              className="fi2 upload-file-input"
               required
             />
+            <div className="upload-file-hint">
+              <i className="fas fa-circle-info" />
+              Select one or more files to add them to this folder.
+            </div>
           </div>
 
           {/* Dual-phase progress — only shown while/after active */}
           {uploadActive && (
-            <div style={{
-              marginTop: 16,
-              background: 'var(--surf-3)',
-              border: '1px solid var(--brd)',
-              borderRadius: 'var(--radius)',
-              padding: '14px 16px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 12,
-            }}>
+            <div className="upload-progress-panel">
               {/* Batch file list */}
               {batchFiles.length > 1 && (
                 <div style={{
@@ -680,14 +1072,175 @@ export default function CloudFolder() {
             </div>
           )}
 
-          <div style={{ display:'flex', gap:8, marginTop:14 }}>
-            <button type="button" className="btn bs" style={{ flex:1 }} onClick={() => setShowUpload(false)}>Close</button>
-            <button type="submit" className="btn bp" style={{ flex:2 }}
+          <div className="upload-actions">
+            <button type="button" className="btn bs" onClick={() => setShowUpload(false)}>Close</button>
+            <button type="submit" className="btn bp upload-submit"
               disabled={uploadActive && !uploadDone && !uploadError}>
-              <i className="fas fa-upload" /> Upload
+              <i className={`fas ${uploadActive && !uploadDone && !uploadError ? 'fa-spinner fa-spin' : 'fa-upload'}`} />
+              {uploadActive && !uploadDone && !uploadError ? 'Uploading…' : 'Upload'}
             </button>
           </div>
         </form>
+      </Modal>
+
+      {/* ── Import from Telegram Modal ── */}
+      <Modal
+        open={showImport}
+        onClose={() => setShowImport(false)}
+        title="Import from Telegram"
+        wide
+        className="telegram-import-modal"
+        overlayClassName="telegram-import-overlay"
+      >
+        <div className={`telegram-import-body${selectedChat ? ' has-selected-chat' : ''}`}>
+          {modalMsg && <div className="login-err telegram-import-error">{modalMsg}</div>}
+          <div className={`telegram-import-content${selectedChat ? ' has-selected-chat' : ''}`}>
+          <div className="telegram-import-chat-list" onScroll={loadMoreChatsOnScroll}>
+            <div className="telegram-import-pane-title">Choose a chat</div>
+            {sourceChats.map(chat => (
+              <button
+                type="button"
+                className="telegram-import-chat"
+                key={chat.peerId}
+                onClick={() => selectSourceChat(chat.peerId)}
+                aria-pressed={selectedChat === chat.peerId}
+                disabled={messagesLoading || loadingMoreMessages || importBatchActive}
+                style={{
+                  width:'100%', display:'flex', alignItems:'center', gap:10, padding:'10px 8px',
+                  border:0, borderBottom:'1px solid var(--brd)', cursor:'pointer', textAlign:'left',
+                  background:selectedChat === chat.peerId ? 'var(--pri-lo)' : 'transparent',
+                  color:'var(--txt)', borderRadius:6,
+                  opacity:messagesLoading || loadingMoreMessages || importBatchActive ? 0.65 : 1,
+                }}
+              >
+                <ChatAvatar chat={chat} />
+                <span style={{ fontSize:13, fontWeight:600, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>
+                  {chat.title}
+                </span>
+              </button>
+            ))}
+            {chatsLoading && sourceChats.length === 0 && (
+              <div className="es"><i className="fas fa-spinner fa-spin" /> Loading chats…</div>
+            )}
+            {!chatsLoading && sourceChats.length === 0 && (
+              <div style={{ fontSize:13, color:'var(--txt-m)', padding:12 }}>No Telegram chats found.</div>
+            )}
+            {loadingMoreChats && <div className="es"><i className="fas fa-spinner fa-spin" /> Loading more chats…</div>}
+            {hasMoreChats && !loadingMoreChats && sourceChats.length > 0 && (
+              <button type="button" className="btn bs" style={{ width:'100%', marginTop:8 }} onClick={() => loadSourceChats(nextChatCursor, true)}>
+                Load 10 more chats
+              </button>
+            )}
+          </div>
+          <div className="telegram-import-message-list" onScroll={loadMoreMessagesOnScroll}>
+            {selectedSourceChat && (
+              <div className="telegram-import-selected-chat">
+                <button
+                  type="button"
+                  className="telegram-import-back"
+                  onClick={() => setSelectedChat('')}
+                  disabled={importBatchActive}
+                >
+                  <i className="fas fa-arrow-left" /> <span>All chats</span>
+                </button>
+                <ChatAvatar key={selectedSourceChat.peerId} chat={selectedSourceChat} className="telegram-import-selected-avatar" />
+                <div className="telegram-import-selected-name" title={selectedSourceChat.title}>
+                  {selectedSourceChat.title}
+                </div>
+              </div>
+            )}
+            {selectedChat && (
+              <div className="telegram-import-selection-bar">
+                <span>{selectedMessageIds.length}/20 selected</span>
+                <div className="telegram-import-selection-actions">
+                  <button
+                    type="button"
+                    className="btn bs"
+                    onClick={() => setSelectedMessageIds([])}
+                    disabled={!selectedMessageIds.length || importBatchActive}
+                  >
+                    Clear
+                  </button>
+                  <button
+                    type="button"
+                    className="btn bp"
+                    onClick={() => handleImportMessages()}
+                    disabled={!selectedMessageIds.length || importBatchActive}
+                  >
+                    <i className="fas fa-cloud-arrow-down" />
+                    {`Import selected (${selectedMessageIds.length})`}
+                  </button>
+                </div>
+              </div>
+            )}
+            {!selectedChat && !messagesLoading && (
+              <div style={{ fontSize:13, color:'var(--txt-m)', padding:'12px 0' }}>Select a chat to view its latest files.</div>
+            )}
+            {messagesLoading && <div className="es"><i className="fas fa-spinner fa-spin" /> Loading files…</div>}
+            {selectedChat && !messagesLoading && sourceMessages.length === 0 && (
+              <div style={{ fontSize:13, color:'var(--txt-m)', padding:'12px 0' }}>
+                {hasMoreMessages ? 'No files in these 20 messages. Load older messages to continue.' : 'No media files found in this chat.'}
+              </div>
+            )}
+            {sourceMessages.length > 0 && (
+              <div className="telegram-import-message-items">
+                {sourceMessages.map(message => {
+                  const progress = importProgress[message.id];
+                  const isImporting = importBatchActive && progress?.status === 'active';
+                  const progressLabel = progress?.mode === 'copy'
+                    ? `DL ${progress.downloadPercent || 0}% / UL ${progress.uploadPercent || 0}%`
+                    : 'Importing…';
+                  return (
+                  <div key={message.id} className="telegram-import-message">
+                    <input
+                      type="checkbox"
+                      className="telegram-import-checkbox"
+                      checked={selectedMessageIds.includes(message.id)}
+                      disabled={Boolean(message.imported || importBatchActive)}
+                      aria-label={`Select ${message.filename || 'Telegram media'}`}
+                      onChange={() => toggleSourceMessage(message.id)}
+                    />
+                    <i className="fas fa-file telegram-import-message-icon" />
+                    <div className="telegram-import-message-info">
+                      <div className="telegram-import-filename">{message.filename || 'Telegram media'}</div>
+                      <div className="telegram-import-message-meta" title={message.caption || ''}>
+                        {message.size ? fmtSize(message.size) : 'Size unavailable'}
+                        {message.caption ? ` · ${message.caption}` : ''}
+                        {message.protected ? ' · forwarding restricted' : ''}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={`btn ${message.imported ? 'bs' : 'bp'}${isImporting && progress?.mode === 'copy' ? ' telegram-import-progress-button' : ''}`}
+                      disabled={Boolean(message.imported || importBatchActive)}
+                      title={progress?.error || undefined}
+                      onClick={() => handleImportMessage(message)}
+                    >
+                      {isImporting
+                        ? progress?.mode === 'copy'
+                          ? progressLabel
+                          : <><i className="fas fa-spinner fa-spin" /> {progressLabel}</>
+                        : message.imported ? <><i className="fas fa-circle-check" /> Imported</>
+                          : progress?.status === 'error' ? 'Retry'
+                            : message.protected ? 'Save copy' : 'Import'}
+                    </button>
+                  </div>
+                  );
+                })}
+              </div>
+            )}
+            {loadingMoreMessages && <div className="es"><i className="fas fa-spinner fa-spin" /> Loading older messages…</div>}
+            {hasMoreMessages && !loadingMoreMessages && (
+              <button type="button" className="btn bs" style={{ width:'100%', marginTop:8 }} onClick={() => loadSourceMessages(selectedChat, nextMessageOffset, true)}>
+                Load 20 older messages
+              </button>
+            )}
+          </div>
+          </div>
+          <div className="telegram-import-footer">
+            <button type="button" className="btn bs" onClick={() => setShowImport(false)}>Close</button>
+          </div>
+        </div>
       </Modal>
 
       {/* ── New Subfolder Modal ── */}
@@ -697,10 +1250,6 @@ export default function CloudFolder() {
           <div className="fg2">
             <label className="fl2">Folder Name</label>
             <input className="fi2" type="text" placeholder="Subfolder Name" value={subName} onChange={e => setSubName(e.target.value)} autoFocus required />
-          </div>
-          <div className="fg2">
-            <label className="fl2">Channel ID <span style={{ color:'var(--txt-d)' }}>(optional)</span></label>
-            <input className="fi2" type="text" placeholder="-100XXXXXXXXXX" value={subChan} onChange={e => setSubChan(e.target.value)} />
           </div>
           <div style={{ display:'flex', gap:8 }}>
             <button type="button" className="btn bs" style={{ flex:1 }} onClick={() => setShowNewSub(false)}>Cancel</button>
@@ -793,61 +1342,43 @@ export default function CloudFolder() {
         </div>
       </Modal>
 
-      {/* ── Video Player Modal ── */}
-      <Modal open={showVideo} onClose={() => { setShowVideo(false); setMediaUrl(''); }} title={null} wide>
-        <div style={{ padding:'0 0 0 0' }}>
-          <div style={{
-            display:'flex', alignItems:'center', justifyContent:'space-between',
-            padding:'0 36px 14px 0', marginBottom:10,
-          }}>
-            <div style={{ fontSize:14, fontWeight:600, color:'var(--txt)', wordBreak:'break-all' }}>{mediaName}</div>
+      <Modal
+        open={showShareModal}
+        onClose={() => setShowShareModal(false)}
+        title="Public share link"
+        className="share-link-modal"
+      >
+        <div className="share-link-body">
+          {shareBusy && <div className="share-link-status"><i className="fas fa-spinner fa-spin" /> Creating public link…</div>}
+          {shareError && <div className="login-err share-link-error">{shareError}</div>}
+          {shareUrl && (
+            <>
+              <p className="share-link-description">Anyone with this link can view and download the file.</p>
+              <label className="fl2" htmlFor="public-share-url">Share URL</label>
+              <div className="share-link-field">
+                <input
+                  id="public-share-url"
+                  className="fi2"
+                  type="url"
+                  value={shareUrl}
+                  readOnly
+                  autoFocus
+                  onFocus={event => event.currentTarget.select()}
+                />
+                <button type="button" className="btn bp" onClick={copyShareLink}>
+                  <i className="fas fa-copy" /> Copy link
+                </button>
+              </div>
+              {shareNotice && <div className="share-link-notice" role="status">{shareNotice}</div>}
+            </>
+          )}
+          <div className="share-link-actions">
+            <button type="button" className="btn bs" onClick={() => setShowShareModal(false)}>Close</button>
           </div>
-          {mediaUrl && (
-            <video
-              src={mediaUrl}
-              controls autoPlay
-              style={{ width:'100%', maxHeight:'70vh', borderRadius:'var(--radius)', background:'#000' }}
-            />
-          )}
         </div>
       </Modal>
 
-      {/* ── Image Viewer Modal ── */}
-      <Modal open={showImage} onClose={() => { setShowImage(false); setMediaUrl(''); }} title={mediaName} wide>
-        <div style={{ textAlign:'center' }}>
-          {mediaUrl && (
-            <img
-              src={mediaUrl}
-              alt={mediaName}
-              style={{ maxWidth:'100%', maxHeight:'70vh', borderRadius:'var(--radius)', border:'1px solid var(--brd)' }}
-            />
-          )}
-        </div>
-      </Modal>
-
-      {/* ── Audio Player Modal ── */}
-      <Modal open={showAudio} onClose={() => { setShowAudio(false); setMediaUrl(''); }} title={mediaName}>
-        <div style={{ textAlign:'center', padding:'20px 0' }}>
-          <i className="fas fa-music" style={{ fontSize:56, color:'var(--pri)', marginBottom:20, display:'block', opacity:0.8 }} />
-          {mediaUrl && (
-            <audio src={mediaUrl} controls autoPlay style={{ width:'100%', maxWidth:380 }} />
-          )}
-        </div>
-      </Modal>
-
-      {/* ── PDF Viewer Modal ── */}
-      <Modal open={showPdf} onClose={() => { setShowPdf(false); setMediaUrl(''); }} title={null} wide>
-        <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:12, paddingRight:36 }}>
-          <div style={{ fontSize:14, fontWeight:600, color:'var(--txt)', wordBreak:'break-all' }}>{mediaName}</div>
-        </div>
-        {mediaUrl && (
-          <iframe
-            src={mediaUrl}
-            title={mediaName}
-            style={{ width:'100%', height:'72vh', border:'none', borderRadius:'var(--radius)' }}
-          />
-        )}
-      </Modal>
+      <FilePreviewModal file={previewFile} onClose={() => setPreviewFile(null)} />
 
       {/* ── Floating upload indicator — visible when modal is closed but upload is running ── */}
       {uploadActive && !showUpload && (
@@ -862,6 +1393,17 @@ export default function CloudFolder() {
           onClick={() => setShowUpload(true)}
         />
       )}
+      {importBatchActive && !showImport && (
+        <TelegramImportFAB
+          progress={activeImportProgress}
+          filename={activeImportMessage?.filename}
+          stacked={uploadActive && !showUpload}
+          onClick={() => {
+            setShowUpload(false);
+            setShowImport(true);
+          }}
+        />
+      )}
 
       <style>{`
         @keyframes fabIn {
@@ -870,6 +1412,275 @@ export default function CloudFolder() {
         }
       `}</style>
     </Layout>
+  );
+}
+
+function FilePreviewModal({ file, onClose }) {
+  useEffect(() => {
+    if (!file) return undefined;
+    const previousOverflow = document.body.style.overflow;
+    const handleKeyDown = event => {
+      if (event.key === 'Escape') onClose();
+    };
+    document.body.style.overflow = 'hidden';
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [file?.uniqueId]);
+
+  if (!file) return null;
+  const kind = previewKind(file.filename);
+  const downloadUrl = `/download/${encodeURIComponent(file.filename)}?uniqueId=${encodeURIComponent(file.uniqueId)}`;
+
+  return (
+    <div
+      className="cloud-preview-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Preview ${file.filename}`}
+      onMouseDown={event => event.target === event.currentTarget && onClose()}
+    >
+      <div className="cloud-preview-shell">
+        <header className="cloud-preview-header">
+          <div className="cloud-preview-file-heading">
+            <span className="cloud-preview-file-icon"><i className={`fas ${fileIcon(file.filename).icon}`} /></span>
+            <span className="cloud-preview-file-name" title={file.filename}>{file.filename}</span>
+            <span className="cloud-preview-kind">{kind === 'unsupported' ? 'File preview' : fileTypeLabel(file.filename)}</span>
+          </div>
+          <div className="cloud-preview-actions">
+            <a className="cloud-preview-action" href={downloadUrl} target="_blank" rel="noreferrer">
+              <i className="fas fa-download" /><span>Download</span>
+            </a>
+            <button type="button" className="cloud-preview-close" onClick={onClose} aria-label="Close preview">
+              <i className="fas fa-times" />
+            </button>
+          </div>
+        </header>
+        <main className="cloud-preview-stage">
+          <FilePreviewBody file={file} kind={kind} downloadUrl={downloadUrl} />
+        </main>
+      </div>
+    </div>
+  );
+}
+
+function FilePreviewBody({ file, kind, downloadUrl }) {
+  const streamUrl = `/stream/${encodeURIComponent(file.uniqueId)}`;
+  if (kind === 'video' || kind === 'audio' || kind === 'image') {
+    return <NativeFilePreview file={file} kind={kind} streamUrl={streamUrl} downloadUrl={downloadUrl} />;
+  }
+  if (kind === 'pdf') {
+    return <iframe className="cloud-pdf-preview" src={streamUrl} title={file.filename} />;
+  }
+  if (['text', 'markdown', 'docx', 'pptx'].includes(kind)) {
+    return <AsyncFilePreview file={file} kind={kind} streamUrl={streamUrl} downloadUrl={downloadUrl} />;
+  }
+  return (
+    <UnsupportedFilePreview
+      file={file}
+      downloadUrl={downloadUrl}
+      message="This file format cannot be rendered safely in the browser."
+    />
+  );
+}
+
+function NativeFilePreview({ file, kind, streamUrl, downloadUrl }) {
+  const [failed, setFailed] = useState(false);
+  const [zoom, setZoom] = useState(1);
+  const previewError = kind === 'image'
+    ? 'This image format is not supported by your browser.'
+    : `This ${kind} format or codec is not supported by your browser.`;
+
+  useEffect(() => {
+    setFailed(false);
+    setZoom(1);
+  }, [file.uniqueId]);
+
+  if (failed) {
+    return <UnsupportedFilePreview file={file} downloadUrl={downloadUrl} message={previewError} />;
+  }
+  if (kind === 'image') {
+    return (
+      <div className="cloud-image-preview">
+        <div className="cloud-image-canvas">
+          <img
+            src={streamUrl}
+            alt={file.filename}
+            onError={() => setFailed(true)}
+            style={{ transform: `scale(${zoom})` }}
+          />
+        </div>
+        <div className="cloud-image-controls" aria-label="Image zoom controls">
+          <button type="button" onClick={() => setZoom(value => Math.max(0.25, value - 0.25))} aria-label="Zoom out">
+            <i className="fas fa-minus" />
+          </button>
+          <button type="button" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
+          <button type="button" onClick={() => setZoom(value => Math.min(4, value + 0.25))} aria-label="Zoom in">
+            <i className="fas fa-plus" />
+          </button>
+        </div>
+      </div>
+    );
+  }
+  if (kind === 'video') {
+    return (
+      <div className="cloud-media-preview">
+        <video src={streamUrl} controls playsInline onError={() => setFailed(true)} />
+      </div>
+    );
+  }
+  return (
+    <div className="cloud-audio-preview">
+      <div className="cloud-audio-art"><i className="fas fa-music" /></div>
+      <div className="cloud-audio-title">{file.filename}</div>
+      <audio src={streamUrl} controls onError={() => setFailed(true)} />
+    </div>
+  );
+}
+
+function AsyncFilePreview({ file, kind, streamUrl, downloadUrl }) {
+  const contentRef = useRef(null);
+  const viewerRef = useRef(null);
+  const [status, setStatus] = useState('loading');
+  const [error, setError] = useState('');
+  const [text, setText] = useState('');
+  const [html, setHtml] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    const controller = new AbortController();
+    const maxBytes = 32 * 1024 * 1024;
+    setStatus('loading');
+    setError('');
+    setText('');
+    setHtml('');
+
+    const loadPreview = async () => {
+      try {
+        if (file.size > maxBytes) throw new Error('This file is too large for in-browser preview. Download it to open it.');
+        const response = await fetch(streamUrl, { credentials: 'include', signal: controller.signal });
+        if (!response.ok) throw new Error(`Could not load preview (${response.status}).`);
+        const contentLength = Number(response.headers.get('Content-Length') || file.size || 0);
+        if (contentLength > maxBytes) throw new Error('This file is too large for in-browser preview. Download it to open it.');
+
+        if (kind === 'text' || kind === 'markdown') {
+          const source = await response.text();
+          if (source.length > maxBytes) throw new Error('This file is too large for in-browser preview. Download it to open it.');
+          if (kind === 'markdown') {
+            const [markedModule, purifierModule] = await Promise.all([import('marked'), import('dompurify')]);
+            const rendered = await markedModule.marked.parse(source);
+            const safeHtml = purifierModule.default.sanitize(rendered, {
+              FORBID_TAGS: ['iframe', 'object', 'embed', 'style', 'form', 'video', 'audio', 'source'],
+              FORBID_ATTR: ['style'],
+            });
+            const parsed = new DOMParser().parseFromString(safeHtml, 'text/html');
+            parsed.querySelectorAll('img').forEach(image => {
+              if (/^(https?:)?\/\//i.test(image.getAttribute('src') || '')) image.remove();
+            });
+            parsed.querySelectorAll('a').forEach(link => {
+              link.target = '_blank';
+              link.rel = 'noopener noreferrer';
+            });
+            if (!cancelled) setHtml(parsed.body.innerHTML);
+          } else if (!cancelled) {
+            setText(source);
+          }
+        } else {
+          const buffer = await response.arrayBuffer();
+          if (buffer.byteLength > maxBytes) throw new Error('This file is too large for in-browser preview. Download it to open it.');
+          if (kind === 'docx') {
+            const { renderAsync } = await import('docx-preview');
+            if (cancelled || !contentRef.current) return;
+            await renderAsync(buffer, contentRef.current, contentRef.current, {
+              renderAltChunks: false,
+              renderComments: false,
+              renderChanges: false,
+              ignoreLastRenderedPageBreak: false,
+            });
+          } else {
+            const { PPTXViewer } = await import('pptx-viewer');
+            if (cancelled || !contentRef.current) return;
+            const viewer = new PPTXViewer(contentRef.current, {
+              showControls: true,
+              keyboardNavigation: true,
+            });
+            viewerRef.current = viewer;
+            await viewer.load(buffer);
+          }
+        }
+        if (!cancelled) setStatus('ready');
+      } catch (previewError) {
+        if (cancelled || previewError.name === 'AbortError') return;
+        viewerRef.current?.destroy();
+        viewerRef.current = null;
+        contentRef.current?.replaceChildren();
+        setError(previewError.message || 'This file could not be previewed.');
+        setStatus('error');
+      }
+    };
+
+    loadPreview();
+    return () => {
+      cancelled = true;
+      controller.abort();
+      viewerRef.current?.destroy();
+      viewerRef.current = null;
+      contentRef.current?.replaceChildren();
+    };
+  }, [file.uniqueId, kind, streamUrl]);
+
+  return (
+    <div className={`cloud-document-preview cloud-document-${kind}`}>
+      {status === 'loading' && (
+        <div className="cloud-preview-state"><i className="fas fa-spinner fa-spin" /><span>Preparing preview…</span></div>
+      )}
+      {status === 'error' && <UnsupportedFilePreview file={file} downloadUrl={downloadUrl} message={error} />}
+      {kind === 'text' && status === 'ready' && <pre className="cloud-text-content">{text}</pre>}
+      {kind === 'markdown' && status === 'ready' && (
+        <article className="cloud-markdown-content" dangerouslySetInnerHTML={{ __html: html }} />
+      )}
+      {kind === 'docx' && <div className="cloud-docx-content" ref={contentRef} />}
+      {kind === 'pptx' && <div className="cloud-pptx-content" ref={contentRef} />}
+    </div>
+  );
+}
+
+function UnsupportedFilePreview({ file, downloadUrl, message }) {
+  return (
+    <div className="cloud-preview-state cloud-preview-unsupported">
+      <span className="cloud-preview-unsupported-icon"><i className={`fas ${fileIcon(file.filename).icon}`} /></span>
+      <h2>Preview not available</h2>
+      <p>{message}</p>
+      <a className="cloud-preview-action" href={downloadUrl} target="_blank" rel="noreferrer">
+        <i className="fas fa-download" /> Download {file.filename}
+      </a>
+    </div>
+  );
+}
+
+function TelegramImportFAB({ progress, filename, stacked, onClick }) {
+  const isCopy = progress?.mode === 'copy';
+  const detail = isCopy
+    ? `DL ${progress.downloadPercent || 0}% / UL ${progress.uploadPercent || 0}%`
+    : filename || 'Click to reopen the importer';
+
+  return (
+    <button
+      type="button"
+      className={`telegram-import-fab${stacked ? ' stacked' : ''}`}
+      onClick={onClick}
+      title="Click to reopen Telegram import"
+      aria-label={`Telegram import in progress. ${detail}. Click to reopen.`}
+      aria-live="polite"
+    >
+      <span className="telegram-import-fab-icon"><i className="fas fa-spinner fa-spin" /></span>
+      <span className="telegram-import-fab-copy">
+        <strong>{isCopy ? 'Saving copy…' : 'Importing from Telegram…'}</strong>
+        <span>{detail}</span>
+      </span>
+    </button>
   );
 }
 
@@ -952,17 +1763,48 @@ function UploadFAB({ srvPct, srvDone, tgPct, tgStarted, uploadDone, uploadError,
   );
 }
 
-// ── Thumbnail component with lazy-load ────────────────────────────────────────
-function ThumbImg({ thumbId }) {
-  const [url, setUrl] = useState(null);
+// ── File preview with lazy-loaded Telegram thumbnails ─────────────────────────
+function FileThumbnail({ file }) {
+  const [thumbUrl, setThumbUrl] = useState('');
+  const [usingDirectFile, setUsingDirectFile] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const visual = isImage(file.filename) || isVideo(file.filename);
+  const directUrl = visual
+    ? `/api/cloud/file/${encodeURIComponent(file.uniqueId)}/thumbnail`
+    : '';
+
   useEffect(() => {
     let cancelled = false;
-    fetch(`/api/thumb-url?thumbId=${thumbId}`, { credentials: 'include' })
-      .then(r => r.json())
-      .then(d => { if (!cancelled && d.url) setUrl(d.url); })
-      .catch(() => {});
+    setThumbUrl('');
+    setUsingDirectFile(!file.thumbId);
+    setFailed(false);
+    if (!file.thumbId) return () => { cancelled = true; };
+
+    fetch(`/api/thumb-url?thumbId=${encodeURIComponent(file.thumbId)}`, { credentials: 'include' })
+      .then(response => response.ok ? response.json() : null)
+      .then(result => {
+        if (cancelled) return;
+        if (result?.url) setThumbUrl(result.url);
+        else setUsingDirectFile(true);
+      })
+      .catch(() => { if (!cancelled) setUsingDirectFile(true); });
     return () => { cancelled = true; };
-  }, [thumbId]);
-  if (!url) return <div style={{ fontSize:36, color:'var(--pri)' }}><i className="fas fa-film" /></div>;
-  return <img src={url} alt="thumb" style={{ width:'100%', height:'100%', objectFit:'cover' }} />;
+  }, [file.thumbId]);
+
+  const source = file.thumbId && !usingDirectFile ? thumbUrl : directUrl;
+  if (visual && source && !failed) {
+    return (
+      <img
+        src={source}
+        alt=""
+        loading="lazy"
+        decoding="async"
+        onError={() => {
+          if (file.thumbId && !usingDirectFile) setUsingDirectFile(true);
+          else setFailed(true);
+        }}
+      />
+    );
+  }
+  return <span className="cloud-file-generic-icon"><i className={`fas ${fileIcon(file.filename).icon}`} /></span>;
 }

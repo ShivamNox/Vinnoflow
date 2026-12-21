@@ -51,7 +51,8 @@ The first module of Vinnoflow lets you turn Telegram into your **personal cloud 
 - 🎥 In-browser **video streaming** with seek
 - 🔗 **Public share links** — no login required to view
 - 📁 Nested folders, rename, move, delete
-- 🤖 Upload via Telegram bot (DM or channel post)
+- 📲 Sign in to Telegram with your phone number, login code, and optional 2-step password
+- 🔁 Import files from chats into Vinnoflow folders
 - 🔒 Secure login (bcrypt hashed passwords, session auth)
 - ⚙️ **Zero config files** — full setup through browser wizard
 
@@ -65,37 +66,25 @@ cd Vinnoflow
 npm install && npm start
 ```
 
-Then open **http://localhost:3000** and follow the setup wizard 🎉
+Then open **http://localhost:3000** and create your account with an email and password. MongoDB is optional during account creation.
 
 ---
 
-## 📝 Setup — 3 Simple Screens
+## 📝 Setup
 
-### 1️⃣ Connect Database
-Free MongoDB in 2 minutes at [MongoDB Atlas](https://www.mongodb.com/cloud/atlas/register) → paste URI → connect.
+1. Create your account using an email address and password (minimum 8 characters).
+2. Start using features. Until MongoDB is connected, account and feature data are stored locally in `backend/data/`.
+3. To use MongoDB, open **Database** in the sidebar and add your MongoDB URI. Local feature data is migrated when the connection succeeds.
 
-### 2️⃣ Create Admin Login
-Email + password (8+ chars).
-
-### 3️⃣ Set Up Profile
-Avatar (optional) + display name → **Done!**
+Keep `backend/data/` and make regular backups while using local storage. Do not delete it until MongoDB migration has completed successfully.
 
 ---
 
 ## ☁️ Enable Cloud Storage Module
 
-Click the **Cloud Storage** card on the dashboard. Fill 5 fields:
+Open **Cloud Storage → Connect Telegram**, enter your phone number, and verify the code Telegram sends. If 2-step verification is enabled, enter its password. Vinnoflow creates and archives a private **Vinnoflow** channel for file storage automatically. No bot token, channel ID, or Telegram API credentials are needed from the user.
 
-| Field | Where to Get |
-|---|---|
-| **API ID** & **API Hash** | [my.telegram.org](https://my.telegram.org) → API Development Tools |
-| **Bot Token** | [@BotFather](https://t.me/BotFather) → `/newbot` |
-| **DB Channel ID** | Create private channel → **add bot as admin** → forward a message to [@userinfobot](https://t.me/userinfobot) |
-| **Owner Telegram ID** | Send `/start` to [@userinfobot](https://t.me/userinfobot) |
-
-> ⚠️ **Important:** Bot must be **admin** in your DB Channel — otherwise uploads will fail.
-
-Click **Save & Connect** → wait 15-40 seconds → done ✅
+For self-hosted installs, the server operator must configure Telegram's application credentials (`API_ID` and `API_HASH`) in the backend environment. Telegram requires these internally to create a user session; they are not entered by each user.
 
 ---
 
@@ -103,23 +92,13 @@ Click **Save & Connect** → wait 15-40 seconds → done ✅
 
 | Action | How |
 |---|---|
-| Upload file | Open folder → **Upload** button |
+| Upload file | Open folder → **Upload Files** button |
+| Import from a chat | Open folder → **Import from Telegram** → select a chat and file |
 | Share file | 3-dot menu → **Share** → copy public link |
 | Stream video | Just click any video |
-| Bot upload | DM bot any file OR post in DB channel |
 | Organize | Right-click / 3-dot menu on any item |
 
----
-
-## 🤖 Bot Commands
-
-| Command | Purpose |
-|---|---|
-| `/start` | Start the bot |
-| `/settings` | Link channels to folders |
-| `/addf` | Set default folder |
-| `/activeinfo` | Show active channel mappings |
-| `/clearactive` | Remove a channel mapping |
+Telegram chats that disable forwarding cannot be imported. Vinnoflow does not bypass those restrictions by downloading and re-uploading their media.
 
 ---
 
@@ -128,7 +107,7 @@ Click **Save & Connect** → wait 15-40 seconds → done ✅
 ### v1.0 — Cloud Storage ✅ (Current)
 - Telegram-powered file storage
 - Web dashboard, video streaming, share links
-- Bot integration
+- Telegram user login and chat imports
 
 ### v1.1 — Bot Templates 🚧
 - One-click deploy for popular Telegram bots

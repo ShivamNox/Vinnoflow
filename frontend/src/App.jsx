@@ -2,8 +2,8 @@ import React from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext.jsx';
 import Login from './pages/Login.jsx';
-import Setup from './pages/Setup.jsx';
 import Dashboard from './pages/Dashboard.jsx';
+import Database from './pages/Database.jsx';
 import Profile from './pages/Profile.jsx';
 import Cloud from './pages/Cloud.jsx';
 import CloudFolder from './pages/CloudFolder.jsx';
@@ -19,17 +19,15 @@ function Spinner() {
 }
 
 function ProtectedRoute({ children }) {
-  const { loading, authenticated, setupComplete } = useAuth();
+  const { loading, authenticated } = useAuth();
   if (loading) return <Spinner />;
-  if (!setupComplete) return <Navigate to="/setup" replace />;
   if (!authenticated) return <Navigate to="/login" replace />;
   return children;
 }
 
 function PublicRoute({ children }) {
-  const { loading, authenticated, setupComplete } = useAuth();
+  const { loading, authenticated } = useAuth();
   if (loading) return <Spinner />;
-  if (!setupComplete) return <Navigate to="/setup" replace />;
   if (authenticated) return <Navigate to="/" replace />;
   return children;
 }
@@ -40,8 +38,9 @@ export default function App() {
       <BrowserRouter>
         <Routes>
           <Route path="/login" element={<PublicRoute><Login /></PublicRoute>} />
-          <Route path="/setup" element={<Setup />} />
+          <Route path="/setup" element={<Navigate to="/login" replace />} />
           <Route path="/" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
+          <Route path="/database" element={<ProtectedRoute><Database /></ProtectedRoute>} />
           <Route path="/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />
           <Route path="/cloud" element={<ProtectedRoute><Cloud /></ProtectedRoute>} />
           <Route path="/cloud/folder/*" element={<ProtectedRoute><CloudFolder /></ProtectedRoute>} />

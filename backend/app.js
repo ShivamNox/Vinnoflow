@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import bcrypt from 'bcrypt';
 import { getConfig } from './config/vars.js';
 import { isConnected } from './config/db.js';
+import { createAccount, getAccount } from './auth/accounts.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -40,7 +41,7 @@ export function markSetupComplete() {
 }
 
 export async function checkSetupStatus() {
-  if (_setupComplete) return true;
+  if (_setupComplete || await getAccount()) return true;
   if (!isConnected()) return false;
   try {
     const { Settings } = await import('./features/settings/Models/SettingsModel.js');
@@ -60,6 +61,17 @@ export function requireAuth(req, res, next) {
 app.get('/api/me', async (req, res) => {
   if (!req.session?.auth) return res.json({ authenticated: false });
   try {
+    const account = await getAccount();
+    if (account) {
+      return res.json({
+        authenticated: true,
+        user: {
+          displayName: account.displayName || 'Admin',
+          email: account.email || '',
+          avatarUrl: account.avatarUrl || '',
+        },
+      });
+    }
     let user = { displayName: 'Admin', email: '', avatarUrl: '' };
     if (isConnected()) {
       const { Settings } = await import('./features/settings/Models/SettingsModel.js');
@@ -81,8 +93,41 @@ app.get('/api/me', async (req, res) => {
 // ── GET /api/setup/status ─────────────────────────────────────────────────────
 app.get('/api/setup/status', async (req, res) => {
   const dbConnected    = isConnected();
-  const setupComplete  = await checkSetupStatus();
+  const setupComplete  = Boolean(await getAccount()) || await checkSetupStatus();
   res.json({ dbConnected, setupComplete });
+});
+
+// ── POST /register ────────────────────────────────────────────────────────────
+app.post('/register', async (req, res) => {
+  const { email, password, confirmPassword } = req.body || {};
+  const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  if (!normalizedEmail || typeof password !== 'string' || typeof confirmPassword !== 'string')
+    return res.status(400).json({ ok: false, error: 'Email, password, and confirmation are required' });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail))
+    return res.status(400).json({ ok: false, error: 'Enter a valid email address' });
+  const config = getConfig();
+  if (await checkSetupStatus() || (config.EMAIL && config.PASSWORD))
+    return res.status(409).json({ ok: false, error: 'An account already exists. Please sign in.' });
+  if (password.length < 8)
+    return res.status(400).json({ ok: false, error: 'Password must be at least 8 characters' });
+  if (password !== confirmPassword)
+    return res.status(400).json({ ok: false, error: 'Passwords do not match' });
+  try {
+    const account = await createAccount({
+      email: normalizedEmail,
+      passwordHash: await bcrypt.hash(password, 12),
+    });
+    if (!account)
+      return res.status(409).json({ ok: false, error: 'An account already exists' });
+    req.session.auth = true;
+    req.session.save(error => {
+      if (error) return res.status(500).json({ ok: false, error: 'Session error' });
+      res.json({ ok: true });
+    });
+  } catch (error) {
+    console.error('[register]', error);
+    res.status(500).json({ ok: false, error: 'Could not create account' });
+  }
 });
 
 // ── POST /login ───────────────────────────────────────────────────────────────
@@ -91,7 +136,12 @@ app.post('/login', async (req, res) => {
   if (!email || !password) return res.json({ ok: false, error: 'Email and password required' });
   try {
     let authenticated = false;
-    if (isConnected()) {
+    const account = await getAccount();
+    if (account) {
+      authenticated =
+        account.email === email.toLowerCase().trim() &&
+        await bcrypt.compare(password, account.passwordHash);
+    } else if (isConnected()) {
       const { Settings } = await import('./features/settings/Models/SettingsModel.js');
       const doc = await Settings.findOne({}).lean();
       if (doc?.admin?.email && doc?.admin?.passwordHash) {
@@ -100,13 +150,23 @@ app.post('/login', async (req, res) => {
         authenticated = emailOk && passOk;
       }
     }
-    if (!authenticated) {
+    if (!authenticated && !account) {
       const cfg = getConfig();
       if (cfg.EMAIL && cfg.PASSWORD) {
         authenticated = (email === cfg.EMAIL && password === cfg.PASSWORD);
       }
     }
     if (authenticated) {
+      if (!account) {
+        const { Settings } = await import('./features/settings/Models/SettingsModel.js');
+        const legacy = isConnected() ? await Settings.findOne({}).lean() : null;
+        await createAccount({
+          email: email.toLowerCase().trim(),
+          passwordHash: await bcrypt.hash(password, 12),
+          displayName: legacy?.admin?.displayName || 'Admin',
+          avatarUrl: legacy?.admin?.avatarUrl || '',
+        });
+      }
       req.session.auth = true;
       req.session.save(err => {
         if (err) return res.json({ ok: false, error: 'Session error' });
@@ -140,6 +200,12 @@ app.use((err, req, res, next) => {
 export function addCatchAll() {
   // Binary / API paths that should NOT fall through to React
   const binaryPaths = ['/stream/', '/download/', '/share/', '/cloud/upload', '/api/'];
+
+  app.use((err, req, res, next) => {
+    console.error('[request] Error:', err.stack || err);
+    if (res.headersSent) return next(err);
+    res.status(500).json({ ok: false, error: 'The request failed. Check the backend log for details.' });
+  });
 
   app.get('*', (req, res) => {
     const isBinary = binaryPaths.some(p => req.path.startsWith(p));

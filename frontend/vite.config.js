@@ -10,6 +10,7 @@ export default defineConfig({
     proxy: {
       '/api':       { target: backend, changeOrigin: true },
       '/login':     { target: backend, changeOrigin: true },
+      '/register':  { target: backend, changeOrigin: true },
       '/logout':    { target: backend, changeOrigin: true },
       '/setup':     { target: backend, changeOrigin: true },
       '/profile':   { target: backend, changeOrigin: true },

@@ -246,16 +246,7 @@ export default function Profile() {
   const [pwdBusy, setPwdBusy] = useState(false);
   const [showPwd, setShowPwd] = useState(false);
 
-  const [apiId, setApiId] = useState('');
-  const [apiHash, setApiHash] = useState('');
-  const [botToken, setBotToken] = useState('');
-  const [dbChannelId, setDbChannelId] = useState('');
-  const [ownerId, setOwnerId] = useState('');
   const [tgConnected, setTgConnected] = useState(false);
-  const [tgMsg, setTgMsg] = useState({ ok: false, msg: '' });
-  const [tgBusy, setTgBusy] = useState(false);
-  const [tgConnBusy, setTgConnBusy] = useState(false);
-  const [showTgSecrets, setShowTgSecrets] = useState(false);
 
   const [activeSection, setActiveSection] = useState('profile');
   const observerRef = useRef(null);
@@ -296,14 +287,7 @@ export default function Profile() {
     try {
       const res = await fetch('/profile/get-telegram-creds', { credentials: 'include' });
       const data = await res.json();
-      if (data.ok) {
-        setApiId(data.apiId || '');
-        setApiHash(data.apiHash || '');
-        setBotToken(data.botToken || '');
-        setDbChannelId(data.dbChannelId || '');
-        setOwnerId(data.ownerId || '');
-        setTgConnected(data.connected || false);
-      }
+      if (data.ok) setTgConnected(data.connected || false);
     } catch {}
   };
 
@@ -377,49 +361,6 @@ export default function Profile() {
       setPwdMsg({ ok: false, msg: e.message });
     }
     setPwdBusy(false);
-  };
-
-  const handleTgSave = async (e) => {
-    e.preventDefault();
-    setTgMsg({ ok: false, msg: '' });
-    setTgBusy(true);
-    try {
-      const res = await fetch('/profile/update-telegram', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ apiId, apiHash, botToken, dbChannelId, ownerId }),
-      });
-      const data = await res.json();
-      if (data.ok) setTgMsg({ ok: true, msg: 'Credentials saved successfully!' });
-      else setTgMsg({ ok: false, msg: data.error || 'Failed to save' });
-    } catch (e) {
-      setTgMsg({ ok: false, msg: e.message });
-    }
-    setTgBusy(false);
-  };
-
-  const handleTgConnect = async () => {
-    setTgMsg({ ok: false, msg: '' });
-    setTgConnBusy(true);
-    try {
-      const res = await fetch('/profile/connect-telegram', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({}),
-      });
-      const data = await res.json();
-      if (data.ok) {
-        setTgConnected(true);
-        setTgMsg({ ok: true, msg: 'Telegram connected successfully!' });
-      } else {
-        setTgMsg({ ok: false, msg: data.error || 'Failed to connect' });
-      }
-    } catch (e) {
-      setTgMsg({ ok: false, msg: e.message });
-    }
-    setTgConnBusy(false);
   };
 
   const initials = displayName
@@ -595,119 +536,18 @@ export default function Profile() {
           id="telegram"
           icon="fa-cloud"
           title="Cloud Storage"
-          description="Telegram credentials that power your cloud storage module"
+          description="Connect your Telegram account to use cloud storage"
           badge={<StatusBadge connected={tgConnected} />}
         >
-          <form onSubmit={handleTgSave}>
-            <Message ok={tgMsg.ok} msg={tgMsg.msg} onDismiss={() => setTgMsg({ ok: false, msg: '' })} />
-
-            <div
-              style={{
-                display: 'flex', gap: 12, padding: '12px 14px',
-                background: 'var(--pri-lo)', border: '1px solid var(--pri-mid)',
-                borderRadius: 'var(--radius)', marginBottom: 20, fontSize: 12.5,
-                color: 'var(--txt-m)', lineHeight: 1.55,
-              }}
-            >
-              <i className="fas fa-circle-info" style={{ color: 'var(--pri-h)', fontSize: 14, marginTop: 2, flexShrink: 0 }} />
-              <div>
-                Get your <strong style={{ color: 'var(--txt)' }}>API ID</strong> and{' '}
-                <strong style={{ color: 'var(--txt)' }}>API Hash</strong> from{' '}
-                <a href="https://my.telegram.org" target="_blank" rel="noopener noreferrer"
-                   style={{ color: 'var(--pri-h)', fontWeight: 500 }}>
-                  my.telegram.org
-                </a>. Create a bot via{' '}
-                <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer"
-                   style={{ color: 'var(--pri-h)', fontWeight: 500 }}>
-                  @BotFather
-                </a>{' '}for the Bot Token.
-              </div>
+          <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', gap:16, flexWrap:'wrap' }}>
+            <div style={{ fontSize:13, color:'var(--txt-m)' }}>
+              {tgConnected ? 'Your Telegram account is connected.' : 'Sign in once to connect your Telegram account.'}
             </div>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 10 }}>
-              <button
-                type="button"
-                onClick={() => setShowTgSecrets(v => !v)}
-                style={{
-                  background: 'transparent', border: 'none', color: 'var(--txt-m)',
-                  fontSize: 12, cursor: 'pointer', padding: '4px 8px',
-                  display: 'flex', alignItems: 'center', gap: 6,
-                }}
-              >
-                <i className={`fas ${showTgSecrets ? 'fa-eye-slash' : 'fa-eye'}`} />
-                {showTgSecrets ? 'Hide' : 'Show'} sensitive values
-              </button>
-            </div>
-
-            <div className="two-col" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginBottom: 14 }}>
-              <Field label="API ID">
-                <input
-                  className="fi2" type={showTgSecrets ? 'text' : 'password'} value={apiId}
-                  onChange={e => setApiId(e.target.value)} placeholder="12345678"
-                />
-              </Field>
-              <Field label="API Hash">
-                <input
-                  className="fi2" type={showTgSecrets ? 'text' : 'password'} value={apiHash}
-                  onChange={e => setApiHash(e.target.value)} placeholder="abc123def456..."
-                />
-              </Field>
-            </div>
-
-            <div style={{ marginBottom: 14 }}>
-              <Field label="Bot Token" hint="From @BotFather — format: 123456:AAA...">
-                <input
-                  className="fi2" type={showTgSecrets ? 'text' : 'password'} value={botToken}
-                  onChange={e => setBotToken(e.target.value)} placeholder="123456:ABC-DEF..."
-                />
-              </Field>
-            </div>
-
-            <div className="two-col" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginBottom: 4 }}>
-              <Field label="DB Channel ID" hint="Bot must be admin in this channel">
-                <input
-                  className="fi2" type="text" value={dbChannelId}
-                  onChange={e => setDbChannelId(e.target.value)} placeholder="-100xxxxxxxxxx"
-                />
-              </Field>
-              <Field label="Owner Telegram ID" hint="Your personal Telegram user ID">
-                <input
-                  className="fi2" type="text" value={ownerId}
-                  onChange={e => setOwnerId(e.target.value)} placeholder="123456789"
-                />
-              </Field>
-            </div>
-
-            <div
-              style={{
-                display: 'flex', justifyContent: 'space-between',
-                alignItems: 'center', flexWrap: 'wrap', gap: 12,
-                paddingTop: 20, marginTop: 20, borderTop: '1px solid var(--brd)',
-              }}
-            >
-              <div style={{ fontSize: 12, color: 'var(--txt-d)' }}>
-                {tgConnected
-                  ? 'Cloud storage is active and streaming files'
-                  : 'Save credentials, then click "Connect" to activate'}
-              </div>
-              <div style={{ display: 'flex', gap: 10 }}>
-                <button type="submit" className="btn bs" disabled={tgBusy || tgConnBusy}>
-                  {tgBusy
-                    ? <><i className="fas fa-spinner fa-spin" /> Saving…</>
-                    : <><i className="fas fa-floppy-disk" /> Save</>}
-                </button>
-                <button
-                  type="button" className="btn bp" onClick={handleTgConnect}
-                  disabled={tgBusy || tgConnBusy}
-                >
-                  {tgConnBusy
-                    ? <><i className="fas fa-spinner fa-spin" /> Connecting…</>
-                    : <><i className={`fas ${tgConnected ? 'fa-rotate' : 'fa-bolt'}`} />
-                        {tgConnected ? 'Reconnect' : 'Connect'}</>}
-                </button>
-              </div>
-            </div>
-          </form>
+            <a className="btn bp" href="/cloud">
+              <i className={`fas ${tgConnected ? 'fa-cloud' : 'fa-right-to-bracket'}`} />
+              {tgConnected ? 'Open Cloud Storage' : 'Login / Connect Telegram'}
+            </a>
+          </div>
         </SectionCard>
 
       </div>

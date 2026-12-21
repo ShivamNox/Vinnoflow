@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
 
@@ -7,6 +7,18 @@ export default function Layout({ children, activeNav }) {
   const navigate = useNavigate();
   const location = useLocation();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [dbConnected, setDbConnected] = useState(true);
+  const [dbConfigured, setDbConfigured] = useState(false);
+
+  useEffect(() => {
+    fetch('/profile/database-status', { credentials: 'include' })
+      .then(response => response.json())
+      .then(data => {
+        setDbConnected(Boolean(data.connected));
+        setDbConfigured(Boolean(data.configured));
+      })
+      .catch(() => { setDbConnected(false); setDbConfigured(false); });
+  }, []);
 
   const handleLogout = async () => {
     await logout();
@@ -20,6 +32,7 @@ export default function Layout({ children, activeNav }) {
   const navItems = [
     { id: 'home',    icon: 'fa-house',      label: 'Dashboard',    path: '/' },
     { id: 'cloud',   icon: 'fa-cloud',      label: 'TG Cloud',     path: '/cloud', dot: true },
+    { id: 'database', icon: 'fa-database',  label: 'Database',     path: '/database' },
   ];
 
   return (
@@ -86,6 +99,18 @@ export default function Layout({ children, activeNav }) {
 
       {/* Main content */}
       <main className="mc">
+        {!dbConnected && !dbConfigured && (
+          <div style={{ background:'var(--amber-lo)', border:'1px solid rgba(245,158,11,0.3)', borderRadius:'var(--radius)', padding:'10px 14px', marginBottom:16, color:'var(--amber)', fontSize:13 }}>
+            <i className="fas fa-triangle-exclamation" style={{ marginRight:8 }} />
+            Using local storage. <Link to="/database" style={{ textDecoration:'underline', fontWeight:600 }}>Connect MongoDB</Link> to migrate feature data and keep it in your database.
+          </div>
+        )}
+        {!dbConnected && dbConfigured && (
+          <div style={{ background:'var(--red-lo)', border:'1px solid rgba(239,68,68,0.3)', borderRadius:'var(--radius)', padding:'10px 14px', marginBottom:16, color:'var(--red)', fontSize:13 }}>
+            <i className="fas fa-triangle-exclamation" style={{ marginRight:8 }} />
+            MongoDB is disconnected. Feature writes are paused; reconnect it from <Link to="/database" style={{ textDecoration:'underline', fontWeight:600 }}>Database</Link>.
+          </div>
+        )}
         {children}
       </main>
     </>
