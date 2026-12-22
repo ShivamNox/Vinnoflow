@@ -59,39 +59,48 @@ export default function Database() {
       </div>
 
       <section style={{ maxWidth:680, background:'var(--surf)', border:'1px solid var(--brd)', borderRadius:'var(--radius-lg)', padding:24 }}>
-        <div style={{ display:'flex', alignItems:'center', gap:10, marginBottom:12 }}>
-          <i className={`fas ${connected ? 'fa-circle-check' : configured ? 'fa-triangle-exclamation' : 'fa-hard-drive'}`} style={{ color:connected ? 'var(--green)' : configured ? 'var(--red)' : 'var(--amber)', fontSize:20 }} />
-          <strong>{loading ? 'Checking storage…' : connected ? 'MongoDB connected' : configured ? 'MongoDB disconnected' : 'Using local storage'}</strong>
-        </div>
-        <p style={{ color:'var(--txt-m)', lineHeight:1.6, fontSize:13, marginBottom:20 }}>
-          {connected
-            ? 'Feature data is stored in MongoDB.'
-            : configured
-              ? 'MongoDB is configured but currently unreachable. Feature data is not being redirected to local storage, to avoid losing writes.'
-              : 'Your account and feature data are saved on this server. Connect MongoDB to move feature data there. Keep this server data directory until migration finishes.'}
-        </p>
-
-        {error && <div className="login-err" style={{ marginBottom:16 }}><i className="fas fa-circle-exclamation" /> {error}</div>}
-        {success && <div style={{ background:'var(--green-lo)', color:'var(--green)', padding:12, borderRadius:'var(--radius)', marginBottom:16, fontSize:13 }}>{success}</div>}
-
-        {!connected && (
-          <form onSubmit={connect}>
-            <div className="login-group">
-              <label className="login-label">MongoDB connection URI</label>
-              <input
-                type="password"
-                className="login-input"
-                placeholder="mongodb+srv://user:password@cluster.mongodb.net/vinnoflow"
-                value={uri}
-                onChange={event => setUri(event.target.value)}
-                autoComplete="new-password"
-                required
-              />
+        {loading ? (
+          <div className="database-status-loading" role="status">
+            <i className="fas fa-spinner fa-spin" />
+            <span>Checking database connection…</span>
+          </div>
+        ) : (
+          <>
+            <div style={{ display:'flex', alignItems:'center', gap:10, marginBottom:12 }}>
+              <i className={`fas ${connected ? 'fa-circle-check' : configured ? 'fa-triangle-exclamation' : 'fa-hard-drive'}`} style={{ color:connected ? 'var(--green)' : configured ? 'var(--red)' : 'var(--amber)', fontSize:20 }} />
+              <strong>{connected ? 'MongoDB connected' : configured ? 'MongoDB disconnected' : 'Using local storage'}</strong>
             </div>
-            <button type="submit" className="login-btn" disabled={busy || loading}>
-              {busy ? <><i className="fas fa-spinner fa-spin" /> Connecting and migrating…</> : 'Connect MongoDB'}
-            </button>
-          </form>
+            <p style={{ color:'var(--txt-m)', lineHeight:1.6, fontSize:13, marginBottom:20 }}>
+              {connected
+                ? 'Feature data is stored in MongoDB.'
+                : configured
+                  ? 'MongoDB is configured but currently unreachable. Feature data is not being redirected to local storage, to avoid losing writes.'
+                  : 'Your account and feature data are saved on this server. Connect MongoDB to move feature data there. Keep this server data directory until migration finishes.'}
+            </p>
+
+            {error && <div className="login-err" style={{ marginBottom:16 }}><i className="fas fa-circle-exclamation" /> {error}</div>}
+            {success && <div style={{ background:'var(--green-lo)', color:'var(--green)', padding:12, borderRadius:'var(--radius)', marginBottom:16, fontSize:13 }}>{success}</div>}
+
+            {!connected && (
+              <form onSubmit={connect}>
+                <div className="login-group">
+                  <label className="login-label">MongoDB connection URI</label>
+                  <input
+                    type="password"
+                    className="login-input"
+                    placeholder="mongodb+srv://user:password@cluster.mongodb.net/vinnoflow"
+                    value={uri}
+                    onChange={event => setUri(event.target.value)}
+                    autoComplete="new-password"
+                    required
+                  />
+                </div>
+                <button type="submit" className="login-btn" disabled={busy}>
+                  {busy ? <><i className="fas fa-spinner fa-spin" /> Connecting and migrating…</> : 'Connect MongoDB'}
+                </button>
+              </form>
+            )}
+          </>
         )}
       </section>
     </Layout>

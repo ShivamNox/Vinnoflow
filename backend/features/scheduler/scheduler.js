@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import express from 'express';
 import authMiddleware from '../../auth/auth.js';
 import { isConnected, isMongoSelected } from '../../config/db.js';
-import { getConfig } from '../../config/vars.js';
+import { getConfig, invalidateCache, writeEnvValues } from '../../config/vars.js';
 import { getClient } from '../tgcloud/tgwebcloud.js';
 import { ScheduledEvent } from './Models/ScheduledEventModel.js';
 
@@ -103,10 +103,10 @@ export async function resolveRecipientId(client, value) {
         if (id > 0n) return id;
       }
     } catch {
-      throw new Error('Could not resolve OWNER_ID phone number. Save it as a contact in the connected Telegram account, or use a numeric user ID.');
+      throw new Error('Could not resolve the alert recipient phone number. Save it as a contact in the connected Telegram account, or use a numeric user ID.');
     }
   }
-  throw new Error('Set OWNER_ID to a positive Telegram user ID or a phone number saved in the connected account contacts.');
+  throw new Error('Enter a positive Telegram user ID or a phone number saved in the connected account contacts.');
 }
 
 export async function sendAlertText(client, target, message) {
@@ -458,9 +458,9 @@ async function shutdownVoiceSidecar(sidecar) {
   if (voiceSidecar === sidecar) voiceSidecar = null;
 }
 
-async function getAlertReadiness() {
+async function getAlertReadiness(recipientOverride = '') {
   const client = getClient();
-  const recipientId = String(getConfig().OWNER_ID || '').trim();
+  const recipientId = String(recipientOverride || getConfig().OWNER_ID || '').trim();
   let resolvedId = null;
   let recipientError = '';
   let selfCall = false;
@@ -475,16 +475,27 @@ async function getAlertReadiness() {
       );
       const user = await withTimeout(client.getMe(), OPERATION_TIMEOUT_MS, 'Telegram account check timed out.');
       selfCall = String(user.id) === resolvedId.toString();
+      if (!selfCall) {
+        await withTimeout(
+          resolveRecipientAccessHash(client, resolvedId),
+          OPERATION_TIMEOUT_MS,
+          'Telegram recipient access check timed out.',
+        );
+      }
     } catch (error) {
-      if (error.message.startsWith('Could not resolve OWNER_ID')) {
+      if (
+        error.message.startsWith('Could not resolve the alert recipient')
+        || error.message.startsWith('Could not resolve the Telegram recipient access hash')
+      ) {
         recipientError = error.message;
+        resolvedId = null;
         console.warn('[scheduler] Configured Telegram call recipient could not be resolved.');
       } else {
         throw error;
       }
     }
   } else {
-    recipientError = 'Set OWNER_ID to a positive Telegram user ID or a phone number saved in the connected account contacts.';
+    recipientError = 'Enter a positive Telegram user ID or a phone number saved in the connected account contacts.';
   }
   return {
     connected: Boolean(client),
@@ -857,12 +868,45 @@ export function parseEventInput(body, existing = null, now = Date.now()) {
     : existing?.alertEnabled ?? false;
   if (!title || title.length > 120) throw new EventInputError('Event name must be between 1 and 120 characters.');
   if (!Number.isFinite(startsAt.getTime())) throw new EventInputError('Choose a valid event date and time.');
-  if (startsAt.getTime() < now + 10_000) throw new EventInputError('Choose an event time at least 10 seconds in the future.');
+  if (!existing && startsAt.getTime() < now + 10_000) throw new EventInputError('Choose an event time at least 10 seconds in the future.');
+  if (existing && startsAt.getTime() < now + 10_000 && alertEnabled && !existing.alertEnabled) {
+    throw new EventInputError('Voice alerts can only be enabled for future events.');
+  }
   if (startsAt.getTime() > now + 5 * 365 * 24 * 60 * 60 * 1000) {
     throw new EventInputError('Events can be scheduled up to five years ahead.');
   }
   return { title, startsAt, alertEnabled };
 }
+
+router.get('/owner-id', authMiddleware, (_req, res) => {
+  res.json({ ok: true, configured: Boolean(String(process.env.OWNER_ID || '').trim()) });
+});
+
+router.post('/owner-id', authMiddleware, async (req, res) => {
+  const currentOwnerId = String(process.env.OWNER_ID || '').trim();
+  if (currentOwnerId) {
+    return res.status(409).json({ ok: false, error: 'The global Telegram alert recipient is already configured.' });
+  }
+  const ownerId = typeof req.body?.ownerId === 'string' ? req.body.ownerId.trim() : '';
+  if (!isConfiguredRecipient(ownerId)) {
+    return res.status(400).json({ ok: false, error: 'Enter a Telegram user ID or a phone number saved in the connected account contacts.' });
+  }
+  try {
+    const readiness = await getAlertReadiness(ownerId);
+    if (!readiness.ready) {
+      const error = readiness.selfCall
+        ? 'The alert recipient must be a different Telegram user than the connected calling account.'
+        : readiness.recipientError || 'Connect a personal Telegram account before setting the alert recipient.';
+      return res.status(409).json({ ok: false, error });
+    }
+    writeEnvValues({ OWNER_ID: ownerId });
+    invalidateCache();
+    res.json({ ok: true, configured: true });
+  } catch (error) {
+    console.error('[scheduler] Could not save the Telegram alert recipient:', error.message);
+    res.status(503).json({ ok: false, error: 'Could not verify or save the Telegram alert recipient.' });
+  }
+});
 
 router.get('/status', authMiddleware, async (_req, res) => {
   try {
@@ -892,7 +936,7 @@ router.post('/events', authMiddleware, async (req, res) => {
       const readiness = await getAlertReadiness();
       if (!readiness.ready) {
         const error = readiness.selfCall
-          ? 'OWNER_ID must point to a Telegram user other than the connected calling account.'
+          ? 'The alert recipient must be a Telegram user other than the connected calling account.'
           : readiness.recipientError || 'Connect a personal Telegram account and configure the voice-call recipient.';
         return res.status(409).json({ ok: false, error });
       }
@@ -931,25 +975,41 @@ router.patch('/events/:eventId', authMiddleware, async (req, res) => {
     } catch (error) {
       return res.status(400).json({ ok: false, error: error.message });
     }
-    if (values.alertEnabled) {
+    if (values.alertEnabled && new Date(values.startsAt).getTime() > Date.now()) {
       const readiness = await getAlertReadiness();
       if (!readiness.ready) {
         const error = readiness.selfCall
-          ? 'OWNER_ID must point to a Telegram user other than the connected calling account.'
+          ? 'The alert recipient must be a Telegram user other than the connected calling account.'
           : readiness.recipientError || 'Connect a personal Telegram account and configure the voice-call recipient.';
         return res.status(409).json({ ok: false, error });
       }
     }
+    const startsInFuture = new Date(values.startsAt).getTime() > Date.now();
+    const nextStatus = startsInFuture
+      ? 'scheduled'
+      : event.status === 'scheduled'
+        ? (values.alertEnabled ? 'missed' : 'completed')
+        : event.status;
+    const nextAlertStatus = startsInFuture
+      ? (values.alertEnabled ? 'pending' : 'disabled')
+      : event.status === 'scheduled'
+        ? (values.alertEnabled ? 'missed' : 'disabled')
+        : (values.alertEnabled ? event.alertStatus : 'disabled');
     const updatedCount = await ScheduledEvent.updateOne(
-      { eventId: event.eventId, status: 'scheduled' },
+      { eventId: event.eventId, status: { $ne: 'calling' } },
       {
         ...values,
-        alertStatus: values.alertEnabled ? 'pending' : 'disabled',
-        alertError: '',
+        status: nextStatus,
+        alertStatus: nextAlertStatus,
+        alertError: startsInFuture || event.status !== 'scheduled'
+          ? ''
+          : values.alertEnabled
+            ? 'The event time has passed; no voice call was placed.'
+            : '',
       },
     );
     if (!updatedCount.matchedCount) {
-      return res.status(409).json({ ok: false, error: 'This event has already started and can no longer be changed.' });
+      return res.status(409).json({ ok: false, error: 'This event is currently in progress and cannot be changed.' });
     }
     const updated = await ScheduledEvent.findOne({ eventId: event.eventId }).lean();
     res.json({ ok: true, event: updated });
@@ -961,9 +1021,14 @@ router.patch('/events/:eventId', authMiddleware, async (req, res) => {
 
 router.delete('/events/:eventId', authMiddleware, async (req, res) => {
   try {
-    const result = await ScheduledEvent.deleteOne({ eventId: req.params.eventId, status: 'scheduled' });
+    const event = await ScheduledEvent.findOne({ eventId: req.params.eventId }).lean();
+    if (!event) return res.status(404).json({ ok: false, error: 'Event not found.' });
+    if (event.status === 'calling') {
+      return res.status(409).json({ ok: false, error: 'An event with an active Telegram call cannot be deleted.' });
+    }
+    const result = await ScheduledEvent.deleteOne({ eventId: req.params.eventId, status: { $ne: 'calling' } });
     if (!result.deletedCount) {
-      return res.status(404).json({ ok: false, error: 'Upcoming event not found.' });
+      return res.status(409).json({ ok: false, error: 'This event is currently in progress and cannot be deleted.' });
     }
     res.json({ ok: true });
   } catch (error) {

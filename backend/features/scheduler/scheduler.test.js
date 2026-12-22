@@ -38,6 +38,31 @@ test('event input rejects past, near, and invalid times', () => {
   }, null, now), /valid event date/);
 });
 
+test('past events can be edited without activating a new voice alert', () => {
+  const now = Date.now();
+  const pastDate = new Date(now - 60_000);
+  const existing = {
+    title: 'Old meeting',
+    startsAt: pastDate,
+    alertEnabled: false,
+    status: 'completed',
+  };
+  const updated = parseEventInput({
+    title: 'Renamed old meeting',
+    startsAt: pastDate.toISOString(),
+    alertEnabled: false,
+  }, existing, now);
+
+  assert.equal(updated.title, 'Renamed old meeting');
+  assert.equal(updated.startsAt.getTime(), pastDate.getTime());
+  const pastEnabledEvent = parseEventInput({
+    title: 'Old meeting',
+    startsAt: pastDate.toISOString(),
+    alertEnabled: true,
+  }, { ...existing, alertEnabled: true }, now);
+  assert.equal(pastEnabledEvent.alertEnabled, true);
+});
+
 test('WAV duration reads the sample byte rate and data chunk', () => {
   const dataSize = 16_000;
   const wav = Buffer.alloc(44 + dataSize);
