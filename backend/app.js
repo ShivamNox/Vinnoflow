@@ -6,7 +6,13 @@ import { fileURLToPath } from 'url';
 import bcrypt from 'bcrypt';
 import { getConfig } from './config/vars.js';
 import { isConnected } from './config/db.js';
-import { createAccount, getAccount } from './auth/accounts.js';
+import {
+  createAccount,
+  getAccount,
+  getDatabaseAccount,
+  getLocalAccount,
+  syncLocalAccountToDatabase,
+} from './auth/accounts.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -41,12 +47,12 @@ export function markSetupComplete() {
 }
 
 export async function checkSetupStatus() {
-  if (_setupComplete || await getAccount()) return true;
+  if (await getAccount()) return true;
   if (!isConnected()) return false;
   try {
     const { Settings } = await import('./features/settings/Models/SettingsModel.js');
     const doc = await Settings.findOne({}).lean();
-    _setupComplete = doc?.setupComplete === true;
+    _setupComplete = Boolean(doc?.admin?.email && doc?.admin?.passwordHash);
     return _setupComplete;
   } catch { return false; }
 }
@@ -136,36 +142,42 @@ app.post('/login', async (req, res) => {
   if (!email || !password) return res.json({ ok: false, error: 'Email and password required' });
   try {
     let authenticated = false;
-    const account = await getAccount();
+    const databaseAccount = await getDatabaseAccount();
+    const localAccount = databaseAccount ? null : await getLocalAccount();
+    const account = databaseAccount || localAccount;
     if (account) {
-      authenticated =
-        account.email === email.toLowerCase().trim() &&
+      authenticated = account.email === email.toLowerCase().trim() &&
         await bcrypt.compare(password, account.passwordHash);
-    } else if (isConnected()) {
-      const { Settings } = await import('./features/settings/Models/SettingsModel.js');
-      const doc = await Settings.findOne({}).lean();
-      if (doc?.admin?.email && doc?.admin?.passwordHash) {
-        const emailOk = doc.admin.email.toLowerCase() === email.toLowerCase().trim();
-        const passOk  = await bcrypt.compare(password, doc.admin.passwordHash);
-        authenticated = emailOk && passOk;
-      }
     }
-    if (!authenticated && !account) {
+    if (!authenticated) {
       const cfg = getConfig();
-      if (cfg.EMAIL && cfg.PASSWORD) {
-        authenticated = (email === cfg.EMAIL && password === cfg.PASSWORD);
-      }
+      authenticated = Boolean(
+        cfg.EMAIL
+        && cfg.PASSWORD
+        && email.toLowerCase().trim() === cfg.EMAIL.toLowerCase().trim()
+        && password === cfg.PASSWORD,
+      );
     }
     if (authenticated) {
-      if (!account) {
+      if (!databaseAccount && localAccount && isConnected()) {
+        try {
+          await syncLocalAccountToDatabase();
+        } catch (error) {
+          console.error('[login] Could not sync the local account to MongoDB:', error.message);
+        }
+      } else if (!databaseAccount && !localAccount) {
         const { Settings } = await import('./features/settings/Models/SettingsModel.js');
         const legacy = isConnected() ? await Settings.findOne({}).lean() : null;
-        await createAccount({
-          email: email.toLowerCase().trim(),
-          passwordHash: await bcrypt.hash(password, 12),
-          displayName: legacy?.admin?.displayName || 'Admin',
-          avatarUrl: legacy?.admin?.avatarUrl || '',
-        });
+        try {
+          await createAccount({
+            email: email.toLowerCase().trim(),
+            passwordHash: await bcrypt.hash(password, 12),
+            displayName: legacy?.admin?.displayName || 'Admin',
+            avatarUrl: legacy?.admin?.avatarUrl || '',
+          });
+        } catch (error) {
+          console.error('[login] Could not persist the authenticated account:', error.message);
+        }
       }
       req.session.auth = true;
       req.session.save(err => {

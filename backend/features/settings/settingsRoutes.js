@@ -5,7 +5,7 @@ import { connectDB, isConnected, isMongoSelected } from '../../config/db.js';
 import { writeEnvValues, refreshConfigFromDB } from '../../config/vars.js';
 import { Settings } from './Models/SettingsModel.js';
 import authMiddleware from '../../auth/auth.js';
-import { getAccount, updateAccount } from '../../auth/accounts.js';
+import { getAccount, updateAccount, syncLocalAccountToDatabase } from '../../auth/accounts.js';
 import { migrateLocalData } from '../../config/localStore.js';
 
 const router = express.Router();
@@ -36,6 +36,7 @@ router.post('/connect-db', authMiddleware, async (req, res) => {
   if (!result.ok) return res.json({ ok: false, error: result.error });
   try {
     await migrateLocalData(uri.trim());
+    await syncLocalAccountToDatabase();
   } catch (error) {
     const { disconnectDB } = await import('../../config/db.js');
     await disconnectDB();

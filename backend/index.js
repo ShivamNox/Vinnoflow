@@ -2,6 +2,7 @@
 import { connectDB, disconnectDB } from "./config/db.js";
 import { migrateLocalData } from "./config/localStore.js";
 import { refreshConfigFromDB, getConfig } from "./config/vars.js";
+import { syncLocalAccountToDatabase } from "./auth/accounts.js";
 import { app, addCatchAll } from "./app.js";
 import { initScrapers } from './features/scrapers/scrapers.js';
 
@@ -30,6 +31,7 @@ async function boot() {
     if (result.ok) {
       try {
         await migrateLocalData(cfg.MONGO_URI);
+        await syncLocalAccountToDatabase();
         await refreshConfigFromDB();
         console.log("[boot] Config refreshed from DB");
       } catch (error) {

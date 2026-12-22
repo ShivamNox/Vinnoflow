@@ -1,6 +1,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { isConnected } from '../config/db.js';
 
 const DATA_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../data');
 const ACCOUNTS_FILE = path.join(DATA_DIR, 'accounts.json');
@@ -23,18 +24,67 @@ async function writeAccounts(accounts) {
 
 let writeQueue = Promise.resolve();
 
-export async function getAccount() {
+export function selectAccountSource(databaseAccount, localAccount) {
+  return databaseAccount?.email && databaseAccount?.passwordHash
+    ? databaseAccount
+    : localAccount;
+}
+
+export async function getLocalAccount() {
   const accounts = await readAccounts();
   return accounts[0] || null;
 }
 
+export async function getDatabaseAccount() {
+  if (!isConnected()) return null;
+  const { Settings } = await import('../features/settings/Models/SettingsModel.js');
+  const settings = await Settings.findOne({}).lean();
+  const admin = settings?.admin;
+  if (!admin?.email || !admin?.passwordHash) return null;
+  return {
+    email: admin.email.toLowerCase().trim(),
+    passwordHash: admin.passwordHash,
+    displayName: admin.displayName || '',
+    avatarUrl: admin.avatarUrl || '',
+  };
+}
+
+export async function getAccount() {
+  const databaseAccount = await getDatabaseAccount();
+  if (databaseAccount) return databaseAccount;
+  return getLocalAccount();
+}
+
 export async function createAccount(account) {
+  const normalizedEmail = account.email.toLowerCase().trim();
+  if (isConnected()) {
+    const { Settings } = await import('../features/settings/Models/SettingsModel.js');
+    let settings = await Settings.findOne({});
+    if (!settings) settings = await Settings.create({});
+
+    const storedEmail = settings.admin?.email?.toLowerCase().trim() || '';
+    if (settings.admin?.passwordHash || (storedEmail && storedEmail !== normalizedEmail)) return null;
+
+    settings.admin.email = normalizedEmail;
+    settings.admin.passwordHash = account.passwordHash;
+    settings.admin.displayName = account.displayName || settings.admin.displayName || '';
+    settings.admin.avatarUrl = account.avatarUrl || settings.admin.avatarUrl || '';
+    settings.setupComplete = true;
+    await settings.save();
+    return {
+      email: normalizedEmail,
+      passwordHash: account.passwordHash,
+      displayName: settings.admin.displayName,
+      avatarUrl: settings.admin.avatarUrl,
+    };
+  }
+
   let created;
   const operation = writeQueue.then(async () => {
     const accounts = await readAccounts();
     if (accounts.length) return false;
     created = {
-      email: account.email.toLowerCase().trim(),
+      email: normalizedEmail,
       passwordHash: account.passwordHash,
       displayName: account.displayName || '',
       avatarUrl: account.avatarUrl || '',
@@ -47,6 +97,29 @@ export async function createAccount(account) {
   return ok ? created : null;
 }
 
+export async function syncLocalAccountToDatabase() {
+  if (!isConnected()) return false;
+  const localAccount = await getLocalAccount();
+  if (!localAccount) return false;
+
+  const { Settings } = await import('../features/settings/Models/SettingsModel.js');
+  let settings = await Settings.findOne({});
+  if (!settings) settings = await Settings.create({});
+
+  const storedEmail = settings.admin?.email?.toLowerCase().trim() || '';
+  if (settings.admin?.passwordHash || (storedEmail && storedEmail !== localAccount.email.toLowerCase().trim())) {
+    return false;
+  }
+
+  settings.admin.email = localAccount.email.toLowerCase().trim();
+  settings.admin.passwordHash = localAccount.passwordHash;
+  settings.admin.displayName = localAccount.displayName || settings.admin.displayName || '';
+  settings.admin.avatarUrl = localAccount.avatarUrl || settings.admin.avatarUrl || '';
+  settings.setupComplete = true;
+  await settings.save();
+  return true;
+}
+
 export async function updateAccount(updates) {
   let updated;
   const operation = writeQueue.then(async () => {
@@ -57,5 +130,20 @@ export async function updateAccount(updates) {
     return updated;
   });
   writeQueue = operation.catch(() => {});
-  return operation;
+  const localAccount = await operation;
+
+  if (!isConnected()) return localAccount;
+  const { Settings } = await import('../features/settings/Models/SettingsModel.js');
+  const settings = await Settings.findOne({});
+  if (!settings) return localAccount;
+  for (const [key, value] of Object.entries(updates)) {
+    if (key in settings.admin) settings.admin[key] = value;
+  }
+  await settings.save();
+  return {
+    email: settings.admin.email,
+    passwordHash: settings.admin.passwordHash,
+    displayName: settings.admin.displayName,
+    avatarUrl: settings.admin.avatarUrl,
+  };
 }
