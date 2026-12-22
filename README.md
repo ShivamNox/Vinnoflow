@@ -32,6 +32,7 @@ Vinnoflow is built as a **modular platform**. Each module is independent — ena
 | Module | Status | Description |
 |---|---|---|
 | ☁️ **Cloud Storage** | ✅ **Live (v1)** | Telegram-powered unlimited storage with web UI |
+| 🗓️ **Event Scheduler** | ✅ **Live** | One-time event reminders with optional Telegram voice calls |
 | 🤖 **Bot Templates** | 🚧 Coming Soon | Deploy pre-built Telegram bots in one click |
 | ⚡ **Automation Flows** | 🚧 Coming Soon | Visual workflow builder (like Zapier / n8n) |
 | 🕷️ **Web Scrapers** | 🗓️ Planned | Scheduled scrapers with data export |
@@ -63,10 +64,10 @@ The first module of Vinnoflow lets you turn Telegram into your **personal cloud 
 ```bash
 git clone https://github.com/shivamnox/Vinnoflow.git
 cd Vinnoflow
-npm install && npm start
+npm run build && npm start
 ```
 
-Then open **http://localhost:3000** and create your account with an email and password. MongoDB is optional during account creation.
+The build installs the Node dependencies and prepares the Python voice runtime (Python 3.10+ required). Then open **http://localhost:3000** and create your account with an email and password. MongoDB is optional during account creation.
 
 ---
 
@@ -88,11 +89,21 @@ For self-hosted installs, the server operator must configure Telegram's applicat
 
 ---
 
+## 🗓️ Event Scheduler
+
+Open **Scheduler** to create a one-time event with a date and time in your local time zone. Enable **Telegram voice call** to send “It is time for [event name]” as a Telegram text message first, then call the configured `OWNER_ID` and speak the same phrase. If voice setup fails, a successfully sent text remains a completed text-only alert. The test button uses the same phrase with the current event name (or “your event” if blank); test attempts are limited to one per minute and cannot interrupt a scheduled alert.
+
+Voice calls require a connected **personal Telegram user account** and a different Telegram user in `OWNER_ID` (numeric user ID, or a phone number already saved in that account’s contacts); bot accounts and calls to the calling account are unsupported. A phone number is not needed when Telegram can resolve the numeric ID from the userbot account’s contacts or existing chats. The recipient must be able to receive Telegram calls and answer to hear the reminder. Natural speech is generated using the open-source `edge-tts` client and Microsoft's online neural TTS service, then streamed through the local PyTgCalls sidecar using the bundled ffmpeg/ffprobe binaries. Internet access is required, and the exact reminder phrase (including the event name) is sent to Microsoft to synthesize speech; no API key is needed.
+
+The build creates a local Python 3.10+ virtual environment and installs the sidecar/TTS requirements; `npm start` then uses it automatically. If you already manage a Python environment, set `PYTGCALLS_PYTHON` to its executable and install `backend/features/scheduler/voice-sidecar/requirements.txt` there. The backend uses Teleproto 1.228.5 (Telegram API layer 228), matching PyrogramMod's sidecar layer so Telegram responses decode consistently; it retains compatibility with the existing GramJS session format. The sidecar reuses the already connected Vinnoflow Telegram user login and the existing `API_ID` / `API_HASH`; no separate Telegram login, session string, or new API credentials are required. The GramJS authorization key is adapted in memory for PyTgCalls, and the connected account's recipient access hash is supplied to the sidecar for that call. The sidecar starts automatically when a voice call is attempted, listens only on localhost, and shuts down after call cleanup so it does not remain connected alongside the cloud client. If voice setup fails, the text message remains delivered and the event is recorded as text-only. Events more than two minutes late are marked missed instead of placing a late call. Use Node.js 22 LTS (`.nvmrc`).
+
+---
+
 ## 🎯 Using Cloud Storage
 
 | Action | How |
 |---|---|
-| Upload file | Open folder → **Upload Files** button |
+| Upload files or folders | Open folder → **Upload Files** → choose files and/or folders; nested folder paths are preserved |
 | Import from a chat | Open folder → **Import from Telegram** → select a chat and file |
 | Share file | 3-dot menu → **Share** → copy public link |
 | Stream video | Just click any video |
@@ -131,7 +142,7 @@ Follow [releases](https://github.com/shivamnox/Vinnoflow/releases) to stay updat
 
 ## 🌐 Deploy Online
 
-Vinnoflow works on any Node.js host:
+Vinnoflow works on Node.js 22 LTS hosts:
 
 - **Replit** — click Run
 - **Railway** — free credits

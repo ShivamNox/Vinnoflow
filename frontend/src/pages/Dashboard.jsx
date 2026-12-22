@@ -36,9 +36,9 @@ const modules = [
     icon: 'fa-clock',
     iconClass: '',
     title: 'Scheduler',
-    desc: 'Schedule messages and media to any chat or channel at any time.',
-    tag: { label: 'Coming Soon', cls: 'soon' },
-    path: null,
+    desc: 'Schedule one-time events and receive an optional Telegram voice-call reminder.',
+    tag: { label: 'Active', cls: 'active' },
+    path: '/scheduler',
   },
   {
     id: 'analytics',

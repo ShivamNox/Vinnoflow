@@ -1,5 +1,8 @@
 node_modules/
 backend/node_modules/
+backend/features/scheduler/voice-sidecar/.venv/
+**/__pycache__/
+*.py[cod]
 frontend/node_modules/
 frontend/dist/
 .env

@@ -46,6 +46,7 @@ function fileTypeLabel(name) {
   if (isPdf(name)) return 'PDF';
   return name?.includes('.') ? ext(name).toUpperCase() : 'File';
 }
+const MAX_FILES_PER_UPLOAD = 20;
 
 function Modal({ open, onClose, title, children, wide, className = '', overlayClassName = '' }) {
   if (!open) return null;
@@ -135,6 +136,8 @@ export default function CloudFolder() {
   const [uploadActive,   setUploadActive]   = useState(false);
   const [uploadDone,     setUploadDone]     = useState(false);
   const [uploadError,    setUploadError]    = useState('');
+  const [uploadSelection, setUploadSelection] = useState([]);
+  const [uploadSelectionError, setUploadSelectionError] = useState('');
   const [uploadFileName, setUploadFileName] = useState('');
   const [srvPct,         setSrvPct]         = useState(0);   // browser → server % (whole batch)
   const [srvDone,        setSrvDone]        = useState(false);
@@ -145,10 +148,40 @@ export default function CloudFolder() {
   const [batchIndex,     setBatchIndex]     = useState(0);
   const [batchTotal,     setBatchTotal]     = useState(0);
   const fileInput = useRef(null);
+  const folderInput = useRef(null);
 
   const menuRef  = useRef(null);
   const fabTimer = useRef(null);
   const loadedFolderPath = useRef('');
+
+  const openUploadModal = () => {
+    setUploadActive(false); setUploadDone(false); setUploadError('');
+    setUploadSelection([]); setUploadSelectionError('');
+    setSrvPct(0); setSrvDone(false); setTgPct(0); setTgLabel(''); setTgStarted(false);
+    setUploadFileName(''); setBatchFiles([]); setBatchIndex(0); setBatchTotal(0);
+    if (fileInput.current) fileInput.current.value = '';
+    if (folderInput.current) folderInput.current.value = '';
+    setShowUpload(true);
+  };
+
+  const addUploadSelection = (event, isFolderSelection = false) => {
+    const files = Array.from(event.currentTarget.files || []);
+    event.currentTarget.value = '';
+    if (!files.length) return;
+    if (isFolderSelection && files.some(file => !file.webkitRelativePath)) {
+      setUploadSelectionError('This browser did not provide folder paths. Try a browser that supports folder uploads.');
+      return;
+    }
+
+    setUploadSelectionError('');
+    setUploadSelection(current => [
+      ...current,
+      ...files.map(file => ({
+        file,
+        relativePath: isFolderSelection ? file.webkitRelativePath : '',
+      })),
+    ]);
+  };
 
   const fetchFolder = useCallback(async (page = 1) => {
     const isInitialLoad = loadedFolderPath.current !== folderPath;
@@ -527,130 +560,144 @@ export default function CloudFolder() {
   // ── Upload — dual-phase real progress, multi-file batch ─────────────────────
   const handleUpload = (e) => {
     e.preventDefault();
-    const files = Array.from(fileInput.current?.files || []);
-    if (!files.length || !data?.folder) return;
+    if (!uploadSelection.length || !data?.folder) {
+      setUploadSelectionError('Choose files or folders before uploading.');
+      return;
+    }
 
-    // Reset all state
+    const chunks = [];
+    for (let i = 0; i < uploadSelection.length; i += MAX_FILES_PER_UPLOAD) {
+      chunks.push(uploadSelection.slice(i, i + MAX_FILES_PER_UPLOAD));
+    }
+    const failures = [];
     setUploadActive(true); setUploadDone(false); setUploadError('');
-    setUploadFileName(files.length === 1 ? files[0].name : `${files.length} files`);
+    setUploadSelectionError('');
+    setUploadFileName(uploadSelection.length === 1 ? uploadSelection[0].file.name : `${uploadSelection.length} files`);
     setSrvPct(0); setSrvDone(false);
     setTgPct(0); setTgLabel(''); setTgStarted(false);
-    setBatchFiles(files.map(f => ({ name: f.name, status: 'pending' })));
-    setBatchIndex(0); setBatchTotal(files.length);
+    setBatchFiles(uploadSelection.map(item => ({
+      name: item.relativePath || item.file.name,
+      status: 'pending',
+    })));
+    setBatchIndex(0); setBatchTotal(uploadSelection.length);
 
-    const formData = new FormData();
-    for (const f of files) formData.append('files', f);
-    formData.append('folderId', data.folder.folderId);
-
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/cloud/upload');
-    xhr.withCredentials = true;
-
-    // ── Phase 1: browser → server (real upload % across the whole batch) ───
-    xhr.upload.onprogress = (ev) => {
-      if (!ev.lengthComputable) return;
-      const pct = Math.round((ev.loaded / ev.total) * 100);
-      setSrvPct(pct);
-      if (pct >= 100) setSrvDone(true);
-    };
-
-    // ── Phase 2: SSE stream from server (per-file Telegram %) ──────────────
-    // Persistent buffer — handles JSON payloads split across progress callbacks
-    let sseOffset = 0;
-    let sseBuf = '';
-    let gotComplete = false;
-    let gotError = false;
-
-    const setFileStatus = (index, status) => {
-      setBatchFiles(prev => prev.map((f, i) => (i === index ? { ...f, status } : f)));
-    };
-
-    const processSSEBuffer = () => {
-      // SSE events are separated by double-newline
-      const events = sseBuf.split('\n\n');
-      // Keep the last (possibly incomplete) fragment for next callback
-      sseBuf = events.pop() ?? '';
-      for (const block of events) {
-        for (const line of block.split('\n')) {
-          if (!line.startsWith('data: ')) continue;
-          try {
-            const ev = JSON.parse(line.slice(6));
-            if (ev.phase === 'server_done') {
-              setSrvPct(100); setSrvDone(true);
-              setTgStarted(true); setTgPct(0); setTgLabel('');
-              if (typeof ev.fileIndex === 'number') {
-                setBatchIndex(ev.fileIndex);
-                setUploadFileName(ev.fileName || '');
-                setFileStatus(ev.fileIndex, 'active');
-              }
-            } else if (ev.phase === 'telegram_progress') {
-              setTgStarted(true);
-              setTgPct(ev.percent || 0);
-              if (ev.uploaded && ev.total) setTgLabel(`${ev.uploaded} / ${ev.total}`);
-              if (typeof ev.fileIndex === 'number') {
-                setBatchIndex(ev.fileIndex);
-                setUploadFileName(ev.fileName || '');
-              }
-            } else if (ev.phase === 'file_complete') {
-              if (typeof ev.fileIndex === 'number') setFileStatus(ev.fileIndex, 'done');
-            } else if (ev.phase === 'file_error') {
-              if (typeof ev.fileIndex === 'number') setFileStatus(ev.fileIndex, 'error');
-            } else if (ev.phase === 'complete') {
-              gotComplete = true;
-              setSrvPct(100); setSrvDone(true);
-              setTgPct(100); setUploadDone(true);
-              if (ev.failedCount) {
-                setUploadError(`${ev.failedCount} of ${ev.totalFiles} file(s) failed: ${(ev.failures || []).join(', ')}`);
-              } else {
-                setShowUpload(false);
-              }
-              fetchFolder(filePage);
-            } else if (ev.phase === 'error') {
-              gotError = true;
-              setUploadError(ev.message || 'Upload failed');
-            }
-          } catch {}
-        }
+    const uploadChunk = (items, offset, chunkIndex) => new Promise((resolve, reject) => {
+      const formData = new FormData();
+      for (const item of items) {
+        formData.append('files', item.file);
+        formData.append('relativePaths', item.relativePath);
       }
-    };
+      formData.append('folderId', data.folder.folderId);
 
-    xhr.onprogress = () => {
-      const newChunk = xhr.responseText.slice(sseOffset);
-      sseOffset = xhr.responseText.length;
-      if (!newChunk) return;
-      sseBuf += newChunk;
-      processSSEBuffer();
-    };
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/cloud/upload');
+      xhr.withCredentials = true;
+      let sseOffset = 0;
+      let sseBuffer = '';
+      let gotComplete = false;
+      let chunkError = '';
 
-    xhr.onload = () => {
-      // Flush any remaining buffered data
-      if (sseBuf.trim()) {
-        sseBuf += '\n\n'; // force flush of last event
-        processSSEBuffer();
-      }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        // Only force bars to 100% on genuine success — never after an error phase
-        if (!gotError) {
-          setSrvPct(100); setSrvDone(true);
-          if (!gotComplete) {
-            // No explicit complete event but request succeeded — treat as done
-            setTgPct(100); setUploadDone(true);
-            setShowUpload(false);
-            fetchFolder(filePage);
+      const setFileStatus = (index, status) => {
+        setBatchFiles(prev => prev.map((file, i) => (i === index ? { ...file, status } : file)));
+      };
+
+      const processSSEBuffer = () => {
+        const events = sseBuffer.split('\n\n');
+        sseBuffer = events.pop() ?? '';
+        for (const block of events) {
+          for (const line of block.split('\n')) {
+            if (!line.startsWith('data: ')) continue;
+            try {
+              const event = JSON.parse(line.slice(6));
+              const fileIndex = typeof event.fileIndex === 'number' ? offset + event.fileIndex : null;
+              if (event.phase === 'server_done') {
+                const received = Math.round(((offset + items.length) / uploadSelection.length) * 100);
+                setSrvPct(received);
+                if (offset + items.length === uploadSelection.length) setSrvDone(true);
+                setTgStarted(true); setTgPct(0); setTgLabel('');
+                if (fileIndex !== null) {
+                  setBatchIndex(fileIndex);
+                  setUploadFileName(event.fileName || '');
+                  setFileStatus(fileIndex, 'active');
+                }
+              } else if (event.phase === 'telegram_progress') {
+                setTgStarted(true);
+                setTgPct(event.percent || 0);
+                if (event.uploaded && event.total) setTgLabel(`${event.uploaded} / ${event.total}`);
+                if (fileIndex !== null) {
+                  setBatchIndex(fileIndex);
+                  setUploadFileName(event.fileName || '');
+                }
+              } else if (event.phase === 'file_complete') {
+                if (fileIndex !== null) setFileStatus(fileIndex, 'done');
+              } else if (event.phase === 'file_error') {
+                if (fileIndex !== null) setFileStatus(fileIndex, 'error');
+              } else if (event.phase === 'complete') {
+                gotComplete = true;
+                failures.push(...(event.failures || []));
+              } else if (event.phase === 'error') {
+                chunkError = event.message || 'Upload failed.';
+              }
+            } catch {}
           }
         }
-      } else if (!gotError) {
-        // Non-2xx with no SSE error phase — e.g. a middleware-level failure
-        // (too many files, oversized file) returned as plain JSON.
-        let message = `Upload failed (${xhr.status})`;
-        try { message = JSON.parse(xhr.responseText)?.message || message; } catch {}
-        setUploadError(message);
+      };
+
+      xhr.upload.onprogress = event => {
+        if (!event.lengthComputable) return;
+        const progress = event.loaded / event.total;
+        setSrvPct(Math.min(99, Math.round(((chunkIndex + progress) / chunks.length) * 100)));
+      };
+      xhr.onprogress = () => {
+        const newChunk = xhr.responseText.slice(sseOffset);
+        sseOffset = xhr.responseText.length;
+        if (!newChunk) return;
+        sseBuffer += newChunk;
+        processSSEBuffer();
+      };
+      xhr.onload = () => {
+        if (sseBuffer.trim()) {
+          sseBuffer += '\n\n';
+          processSSEBuffer();
+        }
+        if (xhr.status < 200 || xhr.status >= 300) {
+          let message = `Upload failed (${xhr.status})`;
+          try { message = JSON.parse(xhr.responseText)?.message || message; } catch {}
+          reject(new Error(message));
+        } else if (chunkError) {
+          reject(new Error(chunkError));
+        } else if (!gotComplete) {
+          reject(new Error('Upload response ended before completion.'));
+        } else {
+          resolve();
+        }
+      };
+      xhr.onerror = () => reject(new Error('Network error during upload.'));
+      xhr.send(formData);
+    });
+
+    const runUpload = async () => {
+      try {
+        for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
+          await uploadChunk(chunks[chunkIndex], chunkIndex * MAX_FILES_PER_UPLOAD, chunkIndex);
+        }
+        setSrvPct(100); setSrvDone(true); setTgPct(100); setUploadDone(true);
+        await fetchFolder(filePage);
+        if (failures.length) {
+          setUploadError(`${failures.length} of ${uploadSelection.length} file(s) failed: ${failures.join(', ')}`);
+        } else {
+          setShowUpload(false);
+        }
+      } catch (error) {
+        setBatchFiles(prev => prev.map(file => (
+          file.status === 'pending' || file.status === 'active' ? { ...file, status: 'error' } : file
+        )));
+        setUploadError(error.message || 'Upload failed.');
+        fetchFolder(filePage);
       }
     };
 
-    xhr.onerror = () => setUploadError('Network error during upload');
-
-    xhr.send(formData);
+    runUpload();
   };
 
   // ── Media open ───────────────────────────────────────────────────────────────
@@ -744,7 +791,7 @@ export default function CloudFolder() {
             <button className="btn bs" onClick={openImport}>
               <i className="fab fa-telegram" /> Import from Telegram
             </button>
-            <button className="btn bp" onClick={() => { setUploadActive(false); setUploadDone(false); setUploadError(''); setSrvPct(0); setSrvDone(false); setTgPct(0); setTgLabel(''); setTgStarted(false); setUploadFileName(''); setBatchFiles([]); setBatchIndex(0); setBatchTotal(0); setShowUpload(true); }}>
+            <button className="btn bp" onClick={openUploadModal}>
               <i className="fas fa-upload" /> Upload Files
             </button>
           </div>
@@ -939,7 +986,7 @@ export default function CloudFolder() {
                 <p>Add files here or organize them into a new subfolder. Your uploads will appear here.</p>
               </div>
               <div className="cloud-empty-actions">
-                <button className="btn bp" onClick={() => { setUploadActive(false); setUploadDone(false); setUploadError(''); setSrvPct(0); setSrvDone(false); setTgPct(0); setTgLabel(''); setTgStarted(false); setUploadFileName(''); setBatchFiles([]); setBatchIndex(0); setBatchTotal(0); setShowUpload(true); }}>
+                <button className="btn bp" onClick={openUploadModal}>
                   <i className="fas fa-upload" /> Upload files
                 </button>
                 <button className="btn bs" onClick={() => { setModalMsg(''); setShowNewSub(true); }}>
@@ -957,21 +1004,64 @@ export default function CloudFolder() {
       {/* ── Upload Modal ── */}
       <Modal open={showUpload} onClose={() => setShowUpload(false)} title="Upload Files" className="upload-modal">
         <form onSubmit={handleUpload}>
-          <div className="fg2">
-            <label className="fl2" htmlFor="upload-files">Choose files</label>
-            <input
-              ref={fileInput}
-              id="upload-files"
-              type="file"
-              multiple
-              className="fi2 upload-file-input"
-              required
-            />
-            <div className="upload-file-hint">
-              <i className="fas fa-circle-info" />
-              Select one or more files to add them to this folder.
+          <div className="upload-picker-grid">
+            <div className="fg2">
+              <label className="fl2" htmlFor="upload-files">Choose files</label>
+              <input
+                ref={fileInput}
+                id="upload-files"
+                type="file"
+                multiple
+                className="fi2 upload-file-input"
+                disabled={uploadActive && !uploadDone && !uploadError}
+                onChange={event => addUploadSelection(event)}
+              />
+              <div className="upload-file-hint">
+                <i className="fas fa-circle-info" />
+                Select one or more files to add to this folder.
+              </div>
+            </div>
+            <div className="fg2">
+              <label className="fl2" htmlFor="upload-folders">Choose folders</label>
+              <input
+                ref={folderInput}
+                id="upload-folders"
+                type="file"
+                multiple
+                webkitdirectory=""
+                className="fi2 upload-file-input"
+                disabled={uploadActive && !uploadDone && !uploadError}
+                onChange={event => addUploadSelection(event, true)}
+              />
+              <div className="upload-file-hint">
+                <i className="fas fa-circle-info" />
+                Select a folder; choose again to add more. Nested folders and their files keep the same structure.
+              </div>
             </div>
           </div>
+          {!!uploadSelection.length && (
+            <div className="upload-selection-summary">
+              <span>
+                {uploadSelection.length} file{uploadSelection.length === 1 ? '' : 's'} selected
+                {new Set(uploadSelection.map(item => item.relativePath.split('/')[0]).filter(Boolean)).size > 0
+                  ? ` across ${new Set(uploadSelection.map(item => item.relativePath.split('/')[0]).filter(Boolean)).size} folder(s)`
+                  : ''}
+              </span>
+              <button
+                type="button"
+                className="btn bs"
+                disabled={uploadActive && !uploadDone && !uploadError}
+                onClick={() => { setUploadSelection([]); setUploadSelectionError(''); }}
+              >
+                Clear
+              </button>
+            </div>
+          )}
+          {uploadSelectionError && (
+            <div className="login-err upload-selection-error" role="alert">
+              <i className="fas fa-circle-exclamation" /> {uploadSelectionError}
+            </div>
+          )}
 
           {/* Dual-phase progress — only shown while/after active */}
           {uploadActive && (
@@ -1075,7 +1165,7 @@ export default function CloudFolder() {
           <div className="upload-actions">
             <button type="button" className="btn bs" onClick={() => setShowUpload(false)}>Close</button>
             <button type="submit" className="btn bp upload-submit"
-              disabled={uploadActive && !uploadDone && !uploadError}>
+              disabled={!uploadSelection.length || (uploadActive && !uploadDone && !uploadError)}>
               <i className={`fas ${uploadActive && !uploadDone && !uploadError ? 'fa-spinner fa-spin' : 'fa-upload'}`} />
               {uploadActive && !uploadDone && !uploadError ? 'Uploading…' : 'Upload'}
             </button>

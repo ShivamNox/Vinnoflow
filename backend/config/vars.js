@@ -48,7 +48,7 @@ export async function refreshConfigFromDB() {
       API_HASH:       env.API_HASH               || doc.telegram?.apiHash,
       BOT_TOKEN:      doc.telegram?.botToken     || env.BOT_TOKEN,
       DB_CHANNEL_ID:  doc.telegram?.dbChannelId  || env.DB_CHANNEL_ID,
-      OWNER_ID:       doc.telegram?.ownerId      || env.OWNER_ID,
+      OWNER_ID:       env.OWNER_ID               || doc.telegram?.ownerId,
       SERVER_URL:     doc.serverUrl              || env.SERVER_URL,
       PORT:           env.PORT,
       TG_SESSION:     doc.telegram?.session      || env.TG_SESSION,

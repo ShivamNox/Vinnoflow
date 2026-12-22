@@ -2,9 +2,13 @@
   "name": "vinnoflow",
   "version": "1.0.0",
   "private": true,
+  "engines": {
+    "node": ">=22 <23"
+  },
   "description": "Vinnoflow — Telegram-powered cloud storage automation hub",
   "scripts": {
-    "build": "npm install --prefix backend && npm install --prefix frontend && npm run build --prefix frontend",
+    "build": "npm install --prefix backend && npm install --prefix frontend && npm run build --prefix frontend && npm run setup:voice",
+    "setup:voice": "node backend/scripts/setup-voice.js",
     "start": "node backend/index.js",
     "dev": "npx concurrently \"npm run dev --prefix frontend\" \"node backend/index.js\""
   },
@@ -18,8 +22,9 @@
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
     "express-session": "^1.19.0",
+    "ffmpeg-static": "^5.3.0",
     "mongoose": "^9.13.6",
     "multer": "^2.5.0",
-    "telegram": "^2.26.22"
+    "teleproto": "1.228.5"
   }
 }

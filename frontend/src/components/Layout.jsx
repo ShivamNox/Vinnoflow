@@ -32,6 +32,7 @@ export default function Layout({ children, activeNav }) {
   const navItems = [
     { id: 'home',    icon: 'fa-house',      label: 'Dashboard',    path: '/' },
     { id: 'cloud',   icon: 'fa-cloud',      label: 'TG Cloud',     path: '/cloud', dot: true },
+    { id: 'scheduler', icon: 'fa-calendar-days', label: 'Scheduler', path: '/scheduler' },
     { id: 'database', icon: 'fa-database',  label: 'Database',     path: '/database' },
   ];
 

@@ -6,13 +6,14 @@ import os from "os";
 import crypto from "crypto";
 import multer from "multer";
 import bigInt from "big-integer";
-import { TelegramClient, Api } from "telegram";
-import { StringSession } from "telegram/sessions/index.js";
-import { CustomFile } from "telegram/client/uploads.js";
+import { TelegramClient, Api } from "teleproto";
+import { StringSession } from "teleproto/sessions/index.js";
+import { CustomFile } from "teleproto/client/uploads.js";
 import authMiddleware from "../../auth/auth.js";
 import { Folder, FolderFile, ShareLink } from "./Models/FileModels.js";
 import { Settings } from "../settings/Models/SettingsModel.js";
 import { getConfig, refreshConfigFromDB } from "../../config/vars.js";
+import { parseUploadRelativePath } from "./uploadPaths.js";
 
 const CHUNK   = 1024 * 1024;
 const PREFETCH = 15;
@@ -403,6 +404,38 @@ const fmtSize = (b) => {
 
 const wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);
 
+async function ensureUploadFolders(parentFolderId, folderNames, channelId, folderCache) {
+  let currentParentId = parentFolderId;
+  for (const name of folderNames) {
+    const cacheKey = JSON.stringify([currentParentId, name]);
+    let childFolderId = folderCache.get(cacheKey);
+    if (!childFolderId) {
+      let child = await Folder.findOne({ name, parentId: currentParentId }).lean();
+      if (!child) {
+        childFolderId = (Date.now().toString(36) + Math.random().toString(36).slice(2, 5)).toLowerCase();
+        try {
+          await Folder.create({
+            name,
+            folderId: childFolderId,
+            parentId: currentParentId,
+            channelId,
+          });
+        } catch (error) {
+          if (error.code !== 11000) throw error;
+          child = await Folder.findOne({ name, parentId: currentParentId }).lean();
+          if (!child) throw error;
+        }
+        childFolderId = child?.folderId || childFolderId;
+      } else {
+        childFolderId = child.folderId;
+      }
+      folderCache.set(cacheKey, childFolderId);
+    }
+    currentParentId = childFolderId;
+  }
+  return currentParentId;
+}
+
 async function getSender(dc) {
   const client = getClient();
   if (!client) throw new Error("Cloud not connected");
@@ -718,6 +751,10 @@ async function copyMediaToStorage(client, storage, message, folderId, sourcePeer
 
 async function saveImportedFile({ folderId, sourcePeerId, sourceMessage, storage, storedMessage }) {
   if (!storedMessage?.id) throw new Error("Telegram did not return the saved message.");
+  const normalizedSourcePeerId = String(sourcePeerId || "").trim();
+  if (!normalizedSourcePeerId) {
+    throw new Error("Telegram did not return a valid source chat ID.");
+  }
   const sourceMessageId = Number(sourceMessage?.id);
   if (!Number.isSafeInteger(sourceMessageId) || sourceMessageId <= 0) {
     throw new Error("Telegram did not return a valid source message ID.");
@@ -732,7 +769,7 @@ async function saveImportedFile({ folderId, sourcePeerId, sourceMessage, storage
     messageId: storedMessage.id,
     channelId: storage.channelId,
     channelAccessHash: storage.accessHash,
-    sourcePeerId: String(sourcePeerId),
+    sourcePeerId: normalizedSourcePeerId,
     sourceMessageId,
     caption: sourceMessage.message || "",
     uniqueId,
@@ -741,8 +778,8 @@ async function saveImportedFile({ folderId, sourcePeerId, sourceMessage, storage
   return { filename: sourceMetadata.name || metadata.name, messageId: storedMessage.id };
 }
 
-async function importSourceMessage({ client, storage, dialog, folderId, peerId, messageId, reportMode, reportProgress }) {
-  const sourcePeerId = String(peerId);
+async function importSourceMessage({ client, storage, dialog, folderId, messageId, reportMode, reportProgress }) {
+  const sourcePeerId = String(dialog.id);
   const alreadyImported = await FolderFile.findOne({
     folderId,
     sourcePeerId,
@@ -883,15 +920,22 @@ export async function initRoutes() {
       limit: MESSAGE_PAGE_SIZE,
       offsetId,
     });
-    const sourcePeerId = String(req.params.peerId);
+    const sourcePeerId = String(dialog.id);
+    const pageMessageIds = page
+      .map(message => Number(message.id))
+      .filter(messageId => Number.isSafeInteger(messageId) && messageId > 0);
     const importedFiles = page.length
       ? await FolderFile.find({
           folderId,
-          sourcePeerId,
-          sourceMessageId: { $in: page.map(message => Number(message.id)) },
+          sourceMessageId: {
+            $in: pageMessageIds.flatMap(messageId => [messageId, String(messageId)]),
+          },
         }).lean()
       : [];
-    const importedMessageIds = new Set(importedFiles.map(file => Number(file.sourceMessageId)));
+    const importedMessageIds = new Set(importedFiles
+      .filter(file => String(file.sourcePeerId) === sourcePeerId)
+      .map(file => Number(file.sourceMessageId))
+      .filter(messageId => Number.isSafeInteger(messageId) && messageId > 0));
     const chatType = sourceChatType(dialog);
     const files = page
       .filter(message => message.media instanceof Api.MessageMediaDocument || message.media instanceof Api.MessageMediaPhoto)
@@ -964,7 +1008,6 @@ export async function initRoutes() {
             storage,
             dialog,
             folderId,
-            peerId,
             messageId,
             reportMode: mode => sendProgress({ phase: "file_mode", messageId, mode }),
             reportProgress: (stage, percent) => sendProgress({
@@ -1169,30 +1212,46 @@ export async function initRoutes() {
       if (!client) { sendProgress({ phase: "error", message: "Cloud not connected." }); cleanupAll(); return res.end(); }
       const { folderId } = req.body;
       if (!files.length || !folderId) { sendProgress({ phase: "error", message: "Missing file(s) or folderId" }); cleanupAll(); return res.end(); }
+      const pathField = req.body.relativePaths;
+      const relativePaths = pathField === undefined
+        ? files.map(() => "")
+        : Array.isArray(pathField) ? pathField : [pathField];
+      if (relativePaths.length !== files.length) throw new Error("Upload paths do not match the selected files.");
+      const uploadEntries = files.map((file, index) => ({
+        file,
+        ...parseUploadRelativePath(relativePaths[index], file.originalname),
+      }));
 
       const folder = await Folder.findOne({ folderId }).lean();
       if (!folder) { sendProgress({ phase: "error", message: "Folder not found" }); cleanupAll(); return res.end(); }
       const storage = await getStorageChannel(client, true);
       const targetChannel = storage.peer;
+      const folderCache = new Map();
 
       const totalFiles = files.length;
       let successCount = 0;
       const failures = [];
 
       for (let i = 0; i < files.length; i++) {
-        const file = files[i];
+        const { file, folderSegments, displayPath } = uploadEntries[i];
         const fileName = file.originalname, totalSize = file.size;
-        const fileMeta = { fileName, fileIndex: i, totalFiles };
+        const fileMeta = { fileName: displayPath, fileIndex: i, totalFiles };
 
         sendProgress({ phase: "server_done", ...fileMeta, uploaded: formatBytes(totalSize), total: formatBytes(totalSize) });
         sendProgress({ phase: "telegram_progress", ...fileMeta, percent: 0, uploaded: "0 B", total: formatBytes(totalSize) });
 
         // Multer's diskStorage already wrote this file to a temp path on
-        // disk — GramJS CustomFile just needs that path, no extra buffering.
+        // disk — CustomFile reads directly from the path without extra buffering.
         const tmpPath = file.path;
 
         let lastProgress = 0;
         try {
+          const destinationFolderId = await ensureUploadFolders(
+            folderId,
+            folderSegments,
+            storage.channelId,
+            folderCache,
+          );
           const customFile = new CustomFile(fileName, totalSize, tmpPath);
           const uploadedFile = await client.uploadFile({
             file: customFile, workers: 4,
@@ -1207,7 +1266,7 @@ export async function initRoutes() {
           const msg = await client.sendFile(targetChannel, { file: uploadedFile, caption: fileName, forceDocument: true });
           const uniqueId = Math.random().toString(36).slice(2, 9) + Date.now().toString(36);
           await FolderFile.create({
-            folderId,
+            folderId: destinationFolderId,
             filename: fileName,
             fileId: "",
             messageId: msg.id,
@@ -1221,7 +1280,7 @@ export async function initRoutes() {
           successCount++;
         } catch (fileErr) {
           console.error(`Upload error (file ${i + 1}/${totalFiles}, ${fileName}):`, fileErr.message);
-          failures.push(fileName);
+          failures.push(displayPath);
           sendProgress({ phase: "file_error", ...fileMeta, message: fileErr.message });
         } finally {
           // Always clean up temp file regardless of success or failure

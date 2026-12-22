@@ -284,6 +284,7 @@ export async function migrateLocalData(uri = '') {
     import('../features/tgcloud/Models/BotModels.js'),
     import('../features/scrapers/Models/HDHub4uModel.js'),
     import('../features/scrapers/Models/ScraperSettingsModel.js'),
+    import('../features/scheduler/Models/ScheduledEventModel.js'),
   ]);
   const store = await readStore();
   const migrationKey = crypto.createHash('sha256').update(uri).digest('hex');

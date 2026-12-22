@@ -56,6 +56,12 @@ async function boot() {
   app.use('/api/scrapers', scraperRoutes.default);
   await initScrapers();
 
+  // ── Event scheduler ──
+  const scheduler = await import('./features/scheduler/scheduler.js');
+  app.use('/api/scheduler', scheduler.default);
+  scheduler.startScheduler();
+  console.log('[boot] Event scheduler started');
+
   // ── Add React catch-all LAST (after all API routes) ──
   addCatchAll();
 

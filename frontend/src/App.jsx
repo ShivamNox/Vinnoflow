@@ -9,6 +9,7 @@ import Cloud from './pages/Cloud.jsx';
 import CloudFolder from './pages/CloudFolder.jsx';
 import Scrapers from './pages/Scrapers';
 import HDHub4u from './pages/HDHub4u';
+import Scheduler from './pages/Scheduler.jsx';
 
 function Spinner() {
   return (
@@ -42,6 +43,7 @@ export default function App() {
           <Route path="/" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
           <Route path="/database" element={<ProtectedRoute><Database /></ProtectedRoute>} />
           <Route path="/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />
+          <Route path="/scheduler" element={<ProtectedRoute><Scheduler /></ProtectedRoute>} />
           <Route path="/cloud" element={<ProtectedRoute><Cloud /></ProtectedRoute>} />
           <Route path="/cloud/folder/*" element={<ProtectedRoute><CloudFolder /></ProtectedRoute>} />
           <Route path="*" element={<Navigate to="/" replace />} />
