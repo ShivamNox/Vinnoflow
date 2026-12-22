@@ -15,3 +15,17 @@ test('local account remains available when MongoDB has no complete credentials',
   assert.equal(selectAccountSource(null, localAccount), localAccount);
   assert.equal(selectAccountSource({ email: 'owner@example.com', passwordHash: '' }, localAccount), localAccount);
 });
+
+test('configured MongoDB never falls back to a clone-local account', () => {
+  const localAccount = { email: 'owner@example.com', passwordHash: 'local-hash' };
+
+  assert.equal(selectAccountSource(null, localAccount, true), null);
+  assert.equal(
+    selectAccountSource(
+      { email: 'owner@example.com', passwordHash: 'mongo-hash' },
+      localAccount,
+      true,
+    ).passwordHash,
+    'mongo-hash',
+  );
+});

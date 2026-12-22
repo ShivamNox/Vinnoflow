@@ -1,7 +1,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { isConnected } from '../config/db.js';
+import { isConnected, isMongoSelected } from '../config/db.js';
 
 const DATA_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../data');
 const ACCOUNTS_FILE = path.join(DATA_DIR, 'accounts.json');
@@ -24,10 +24,9 @@ async function writeAccounts(accounts) {
 
 let writeQueue = Promise.resolve();
 
-export function selectAccountSource(databaseAccount, localAccount) {
-  return databaseAccount?.email && databaseAccount?.passwordHash
-    ? databaseAccount
-    : localAccount;
+export function selectAccountSource(databaseAccount, localAccount, mongoSelected = false) {
+  if (databaseAccount?.email && databaseAccount?.passwordHash) return databaseAccount;
+  return mongoSelected ? null : localAccount;
 }
 
 export async function getLocalAccount() {
@@ -36,7 +35,8 @@ export async function getLocalAccount() {
 }
 
 export async function getDatabaseAccount() {
-  if (!isConnected()) return null;
+  if (!isMongoSelected()) return null;
+  if (!isConnected()) throw new Error('MongoDB is configured but not connected');
   const { Settings } = await import('../features/settings/Models/SettingsModel.js');
   const settings = await Settings.findOne({}).lean();
   const admin = settings?.admin;
@@ -50,14 +50,16 @@ export async function getDatabaseAccount() {
 }
 
 export async function getAccount() {
-  const databaseAccount = await getDatabaseAccount();
-  if (databaseAccount) return databaseAccount;
-  return getLocalAccount();
+  const mongoSelected = isMongoSelected();
+  const databaseAccount = mongoSelected ? await getDatabaseAccount() : null;
+  const localAccount = mongoSelected ? null : await getLocalAccount();
+  return selectAccountSource(databaseAccount, localAccount, mongoSelected);
 }
 
 export async function createAccount(account) {
   const normalizedEmail = account.email.toLowerCase().trim();
-  if (isConnected()) {
+  if (isMongoSelected()) {
+    if (!isConnected()) throw new Error('MongoDB is configured but not connected');
     const { Settings } = await import('../features/settings/Models/SettingsModel.js');
     let settings = await Settings.findOne({});
     if (!settings) settings = await Settings.create({});
@@ -98,7 +100,8 @@ export async function createAccount(account) {
 }
 
 export async function syncLocalAccountToDatabase() {
-  if (!isConnected()) return false;
+  if (!isMongoSelected()) return false;
+  if (!isConnected()) throw new Error('MongoDB is configured but not connected');
   const localAccount = await getLocalAccount();
   if (!localAccount) return false;
 
@@ -121,6 +124,23 @@ export async function syncLocalAccountToDatabase() {
 }
 
 export async function updateAccount(updates) {
+  if (isMongoSelected()) {
+    if (!isConnected()) throw new Error('MongoDB is configured but not connected');
+    const { Settings } = await import('../features/settings/Models/SettingsModel.js');
+    const settings = await Settings.findOne({});
+    if (!settings) return null;
+    for (const [key, value] of Object.entries(updates)) {
+      if (key in settings.admin) settings.admin[key] = value;
+    }
+    await settings.save();
+    return {
+      email: settings.admin.email,
+      passwordHash: settings.admin.passwordHash,
+      displayName: settings.admin.displayName,
+      avatarUrl: settings.admin.avatarUrl,
+    };
+  }
+
   let updated;
   const operation = writeQueue.then(async () => {
     const accounts = await readAccounts();
@@ -130,20 +150,5 @@ export async function updateAccount(updates) {
     return updated;
   });
   writeQueue = operation.catch(() => {});
-  const localAccount = await operation;
-
-  if (!isConnected()) return localAccount;
-  const { Settings } = await import('../features/settings/Models/SettingsModel.js');
-  const settings = await Settings.findOne({});
-  if (!settings) return localAccount;
-  for (const [key, value] of Object.entries(updates)) {
-    if (key in settings.admin) settings.admin[key] = value;
-  }
-  await settings.save();
-  return {
-    email: settings.admin.email,
-    passwordHash: settings.admin.passwordHash,
-    displayName: settings.admin.displayName,
-    avatarUrl: settings.admin.avatarUrl,
-  };
+  return operation;
 }

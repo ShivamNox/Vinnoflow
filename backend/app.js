@@ -4,8 +4,8 @@ import session from 'express-session';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import bcrypt from 'bcrypt';
-import { getConfig } from './config/vars.js';
-import { isConnected } from './config/db.js';
+import { getConfig, getEnvironmentCredentials } from './config/vars.js';
+import { isConnected, isMongoSelected } from './config/db.js';
 import {
   createAccount,
   getAccount,
@@ -98,9 +98,13 @@ app.get('/api/me', async (req, res) => {
 
 // ── GET /api/setup/status ─────────────────────────────────────────────────────
 app.get('/api/setup/status', async (req, res) => {
-  const dbConnected    = isConnected();
-  const setupComplete  = Boolean(await getAccount()) || await checkSetupStatus();
-  res.json({ dbConnected, setupComplete });
+  const dbConnected = isConnected();
+  try {
+    const setupComplete = Boolean(await getAccount()) || await checkSetupStatus();
+    res.json({ dbConnected, setupComplete });
+  } catch (error) {
+    res.status(503).json({ dbConnected, setupComplete: false, error: error.message });
+  }
 });
 
 // ── POST /register ────────────────────────────────────────────────────────────
@@ -111,8 +115,10 @@ app.post('/register', async (req, res) => {
     return res.status(400).json({ ok: false, error: 'Email, password, and confirmation are required' });
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail))
     return res.status(400).json({ ok: false, error: 'Enter a valid email address' });
-  const config = getConfig();
-  if (await checkSetupStatus() || (config.EMAIL && config.PASSWORD))
+  if (isMongoSelected() && !isConnected())
+    return res.status(503).json({ ok: false, error: 'MongoDB is configured but not connected. Check the MongoDB URI and network access.' });
+  const environmentCredentials = getEnvironmentCredentials();
+  if (await checkSetupStatus() || (environmentCredentials.email && environmentCredentials.password))
     return res.status(409).json({ ok: false, error: 'An account already exists. Please sign in.' });
   if (password.length < 8)
     return res.status(400).json({ ok: false, error: 'Password must be at least 8 characters' });
@@ -132,7 +138,7 @@ app.post('/register', async (req, res) => {
     });
   } catch (error) {
     console.error('[register]', error);
-    res.status(500).json({ ok: false, error: 'Could not create account' });
+    res.status(isMongoSelected() ? 503 : 500).json({ ok: false, error: error.message || 'Could not create account' });
   }
 });
 
@@ -143,19 +149,19 @@ app.post('/login', async (req, res) => {
   try {
     let authenticated = false;
     const databaseAccount = await getDatabaseAccount();
-    const localAccount = databaseAccount ? null : await getLocalAccount();
+    const localAccount = databaseAccount || isMongoSelected() ? null : await getLocalAccount();
     const account = databaseAccount || localAccount;
     if (account) {
       authenticated = account.email === email.toLowerCase().trim() &&
         await bcrypt.compare(password, account.passwordHash);
     }
-    if (!authenticated) {
-      const cfg = getConfig();
+    if (!authenticated && !account) {
+      const cfg = getEnvironmentCredentials();
       authenticated = Boolean(
-        cfg.EMAIL
-        && cfg.PASSWORD
-        && email.toLowerCase().trim() === cfg.EMAIL.toLowerCase().trim()
-        && password === cfg.PASSWORD,
+        cfg.email
+        && cfg.password
+        && email.toLowerCase().trim() === cfg.email.toLowerCase().trim()
+        && password === cfg.password,
       );
     }
     if (authenticated) {
@@ -188,7 +194,7 @@ app.post('/login', async (req, res) => {
       res.json({ ok: false, error: 'Invalid email or password' });
     }
   } catch (e) {
-    res.json({ ok: false, error: e.message });
+    res.status(isMongoSelected() ? 503 : 500).json({ ok: false, error: e.message });
   }
 });
 

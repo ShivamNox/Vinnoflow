@@ -33,6 +33,13 @@ export function getConfig() {
   return _cache || envSnapshot();
 }
 
+export function getEnvironmentCredentials() {
+  return {
+    email: process.env.EMAIL || '',
+    password: process.env.PASSWORD || '',
+  };
+}
+
 export async function refreshConfigFromDB() {
   try {
     const { Settings } = await import('../features/settings/Models/SettingsModel.js');
