@@ -8,6 +8,7 @@ import {
   parseEventInput,
   resolveRecipientAccessHash,
   resolveRecipientId,
+  recoverInterruptedAlerts,
   sendAlertText,
   withTimeout,
 } from './scheduler.js';
@@ -124,4 +125,43 @@ test('voice-call setup operations time out explicitly and respond to cancellatio
   const pending = withTimeout(new Promise(() => {}), 1000, 'Setup timed out.', cancelled);
   cancel();
   await assert.rejects(pending, error => error.code === 'CALL_CANCELLED');
+});
+
+test('startup recovery uses updateOne for both local-store and Mongo-backed model adapters', async () => {
+  const updates = [];
+  const model = {
+    find(query) {
+      assert.deepEqual(query, { status: 'calling' });
+      return {
+        lean: async () => [
+          { eventId: 'text-alert', alertStatus: 'text_sent' },
+          { eventId: 'voice-alert', alertStatus: 'calling' },
+        ],
+      };
+    },
+    async updateOne(query, update) {
+      updates.push({ query, update });
+    },
+  };
+
+  await recoverInterruptedAlerts(model);
+
+  assert.deepEqual(updates, [
+    {
+      query: { eventId: 'text-alert', status: 'calling', alertStatus: 'text_sent' },
+      update: {
+        status: 'completed',
+        alertStatus: 'text_only',
+        alertError: 'The server restarted after sending the text alert but before completing the voice call.',
+      },
+    },
+    {
+      query: { eventId: 'voice-alert', status: 'calling', alertStatus: { $ne: 'text_sent' } },
+      update: {
+        status: 'failed',
+        alertStatus: 'failed',
+        alertError: 'The server restarted while this alert was in progress.',
+      },
+    },
+  ]);
 });

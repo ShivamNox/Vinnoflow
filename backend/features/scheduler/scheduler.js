@@ -822,21 +822,30 @@ async function checkDueEvents() {
 
 export function startScheduler() {
   if (checkTimer) return;
-  void Promise.all([
-    ScheduledEvent.updateMany({ status: 'calling', alertStatus: 'text_sent' }, {
-      status: 'completed',
-      alertStatus: 'text_only',
-      alertError: 'The server restarted after sending the text alert but before completing the voice call.',
-    }),
-    ScheduledEvent.updateMany({ status: 'calling', alertStatus: { $ne: 'text_sent' } }, {
-      status: 'failed',
-      alertStatus: 'failed',
-      alertError: 'The server restarted while this alert was in progress.',
-    }),
-  ]).then(() => checkDueEvents()).catch(error => {
+  void recoverInterruptedAlerts().then(() => checkDueEvents()).catch(error => {
     console.error('[scheduler] Could not recover interrupted alerts:', error.message);
   });
   checkTimer = setInterval(() => { void checkDueEvents(); }, CHECK_INTERVAL_MS);
+}
+
+export async function recoverInterruptedAlerts(model = ScheduledEvent) {
+  const interruptedEvents = await model.find({ status: 'calling' }).lean();
+  for (const event of interruptedEvents) {
+    const textWasSent = event.alertStatus === 'text_sent';
+    await model.updateOne({
+      eventId: event.eventId,
+      status: 'calling',
+      alertStatus: textWasSent ? 'text_sent' : { $ne: 'text_sent' },
+    }, textWasSent ? {
+      status: 'completed',
+      alertStatus: 'text_only',
+      alertError: 'The server restarted after sending the text alert but before completing the voice call.',
+    } : {
+      status: 'failed',
+      alertStatus: 'failed',
+      alertError: 'The server restarted while this alert was in progress.',
+    });
+  }
 }
 
 export function parseEventInput(body, existing = null, now = Date.now()) {
